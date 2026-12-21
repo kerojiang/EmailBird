@@ -1,0 +1,10 @@
+{
+  "settings.pop3_interval.label": "POP3 check interval (min)",
+  "settings.pop3_interval.description": "POP3 cannot push; it must poll on an interval.",
+  "settings.max_mails.label": "Max messages shown",
+  "settings.max_mails.description": "Maximum messages shown in the list. If the time range has fewer, older mail fills up to this count.",
+  "settings.notify_body.label": "Show body in notification",
+  "settings.notify_body.description": "Off shows only sender and subject.",
+  "settings.show_when_idle.label": "Always show widget",
+  "settings.show_when_idle.description": "When off, the widget shows only when there are unread messages."
+}

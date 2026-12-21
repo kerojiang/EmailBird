@@ -1,0 +1,73 @@
+id = "local/emailbird"
+name = "EmailBird"
+version = "1.0.0"
+plugin_api = 56
+author = "local"
+license = "GPL-3.0"
+icon = "mail"
+description = "低占用邮件客户端：IMAP IDLE 事件推送，通知/预览/回复/删除"
+tags = ["mail", "productivity", "notification"]
+dependencies = ["luajit"]
+
+# 后台无头服务：启动 C 守护进程，收事件、发通知、处理面板命令。
+[[service]]
+id = "service"
+entry = "service.luau"
+
+# 栏挂件：信封图标 + 未读徽章。左键开关面板，中键强制同步。
+[[widget]]
+id = "widget"
+entry = "widget.luau"
+hover_highlight = false
+
+  [widget.actions]
+  middle = "none"
+
+# 弹出面板：邮件列表 / 详情 / 回复 / 设置视图。
+[[panel]]
+id = "panel"
+entry = "panel.luau"
+width = 480
+# 内容自适应：无邮件时面板只占内容高度，消除下方空白；
+# max_height 预留上限，邮件列表超出时由 ui.scroll(flexGrow=1) 内部滚动。
+height = "content"
+max_height = 840
+placement = "attached"
+position = "auto"
+open_near_click = true
+keyboard_focus = "on_demand"
+capture_keys = ["up", "down", "escape", "enter"]
+dismiss_on_outside_click = true
+
+# ---------------- 行为设置 ----------------
+[[setting]]
+key = "pop3_interval"
+type = "int"
+label_key = "settings.pop3_interval.label"
+description_key = "settings.pop3_interval.description"
+default = 60
+min = 15
+max = 1440
+
+[[setting]]
+key = "max_mails"
+type = "int"
+label_key = "settings.max_mails.label"
+description_key = "settings.max_mails.description"
+default = 40
+min = 1
+max = 500
+
+[[setting]]
+key = "notify_body"
+type = "bool"
+label_key = "settings.notify_body.label"
+description_key = "settings.notify_body.description"
+default = true
+
+[[setting]]
+key = "show_when_idle"
+type = "bool"
+label_key = "settings.show_when_idle.label"
+description_key = "settings.show_when_idle.description"
+default = false

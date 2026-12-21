@@ -1,0 +1,16 @@
+# 凭据与本地数据（严禁提交到公开仓库）
+account.local.json
+accounts.json
+daemon/maild
+daemon/*.o
+data/
+*.sock
+*.pid
+授权密码.txt
+*.txt.local
+
+# 本地备份与工作目录
+*.bak
+*.bak-*
+.workbuddy/
+daemon/maild_testbuild.c

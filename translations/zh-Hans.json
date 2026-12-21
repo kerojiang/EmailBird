@@ -1,0 +1,10 @@
+{
+  "settings.pop3_interval.label": "POP3 检查间隔（分钟）",
+  "settings.pop3_interval.description": "POP3 协议不支持推送，只能定时检查。",
+  "settings.max_mails.label": "最多显示邮件数",
+  "settings.max_mails.description": "列表最多显示的邮件封数。时间范围内不足时，会用更早的邮件补足到该数量。",
+  "settings.notify_body.label": "通知显示正文摘要",
+  "settings.notify_body.description": "关闭则通知只显示发件人和主题。",
+  "settings.show_when_idle.label": "始终显示挂件",
+  "settings.show_when_idle.description": "关闭时仅在有未读邮件时显示挂件，无邮件时自动隐藏。"
+}
