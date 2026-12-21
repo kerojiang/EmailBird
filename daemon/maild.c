@@ -137,10 +137,51 @@ static int json_get_int(const char *json, const char *key, int def) {
     return (int)strtol(p, NULL, 10);
 }
 
+/* Number of bytes in a valid UTF-8 sequence starting at c, or 0 if invalid. */
+static int utf8_seq_len(unsigned char c) {
+    if (c < 0x80) return 1;
+    if (c >= 0xC2 && c <= 0xDF) return 2;
+    if (c >= 0xE0 && c <= 0xEF) return 3;
+    if (c >= 0xF0 && c <= 0xF4) return 4;
+    return 0;
+}
+
+/* Escape a string into a JSON value. Any byte sequence that is not valid
+ * UTF-8 is replaced with U+FFFD so the emitted line is always parseable by
+ * json.decode. Raw non-UTF-8 bytes (e.g. an unconverted GBK charset) would
+ * otherwise produce an invalid JSON event that the Luau layer drops, making
+ * the affected mail impossible to open. */
 static void json_escape(const char *src, char *dst, size_t n) {
     size_t i = 0;
-    while (*src && i + 2 < n) {
-        unsigned char c = (unsigned char)*src++;
+    const unsigned char *p = (const unsigned char *)src;
+    while (*p && i + 2 < n) {
+        unsigned char c = *p;
+        int slen = utf8_seq_len(c);
+        if (slen > 1) {
+            /* Validate continuation bytes and overlong/surrogate/out-of-range. */
+            int ok = 1;
+            for (int k = 1; k < slen; k++)
+                if (!p[k] || (p[k] & 0xC0) != 0x80) { ok = 0; break; }
+            if (ok && slen == 3 && c == 0xE0 && p[1] < 0xA0) ok = 0;   /* overlong */
+            if (ok && slen == 3 && c == 0xED && p[1] >= 0xA0) ok = 0;  /* surrogate */
+            if (ok && slen == 4 && c == 0xF0 && p[1] < 0x90) ok = 0;   /* overlong */
+            if (ok && slen == 4 && c == 0xF4 && p[1] >= 0x90) ok = 0;  /* > U+10FFFF */
+            if (ok) {
+                for (int k = 0; k < slen && i + 2 < n; k++) dst[i++] = (char)p[k];
+                p += slen;
+                continue;
+            }
+            /* Invalid sequence: emit replacement char, skip one byte. */
+            if (i + 4 < n) { dst[i++]=(char)0xEF; dst[i++]=(char)0xBF; dst[i++]=(char)0xBD; }
+            p++;
+            continue;
+        }
+        if (slen == 0) {  /* stray continuation / 0xC0 / 0xC1 / 0xF5+ */
+            if (i + 4 < n) { dst[i++]=(char)0xEF; dst[i++]=(char)0xBF; dst[i++]=(char)0xBD; }
+            p++;
+            continue;
+        }
+        p++;  /* ASCII */
         if (c == '"') { dst[i++]='\\'; dst[i++]='"'; }
         else if (c == '\\') { dst[i++]='\\'; dst[i++]='\\'; }
         else if (c == '\n') { dst[i++]='\\'; dst[i++]='n'; }
@@ -438,6 +479,153 @@ static char *imap_read_until_tag(Conn *c, const char *tag, int timeout_ms) {
     }
 }
 
+/* Growable JSON string buffer. */
+typedef struct { char *p; size_t len, cap; } StrBuf;
+static void sb_init(StrBuf *b) { b->cap = 8192; b->len = 0; b->p = malloc(b->cap); }
+static void sb_add(StrBuf *b, const char *fmt, ...) {
+    if (!b->p) return;
+    va_list ap;
+    va_start(ap, fmt);
+    int need = vsnprintf(b->p + b->len, b->cap - b->len, fmt, ap);
+    va_end(ap);
+    if (need < 0) return;
+    if ((size_t)need >= b->cap - b->len) {
+        while ((size_t)need >= b->cap - b->len) b->cap *= 2;
+        b->p = realloc(b->p, b->cap);
+        if (!b->p) return;
+        va_start(ap, fmt);
+        vsnprintf(b->p + b->len, b->cap - b->len, fmt, ap);
+        va_end(ap);
+    }
+    b->len += (size_t)need;
+}
+
+/* Append one byte to a StrBuf (no printf overhead; keeps NUL terminated). */
+static void sb_putc(StrBuf *b, char c) {
+    if (!b || !b->p) return;
+    if (b->len + 2 > b->cap) {
+        size_t nc = b->cap ? b->cap : 8192;
+        while (b->len + 2 > nc) nc *= 2;
+        char *np = realloc(b->p, nc);
+        if (!np) return;
+        b->p = np; b->cap = nc;
+    }
+    b->p[b->len++] = c;
+    b->p[b->len] = '\0';
+}
+
+/* Dynamic variant of json_get_str() for large values (message bodies). */
+static char *json_get_str_alloc(const char *json, const char *key, size_t *outlen) {
+    if (outlen) *outlen = 0;
+    char needle[128];
+    snprintf(needle, sizeof(needle), "\"%s\"", key);
+    size_t nlen = strlen(needle);
+    const char *p = json;
+    for (;;) {
+        p = strstr(p, needle);
+        if (!p) return NULL;
+        const char *colon = p + nlen;
+        while (*colon == ' ' || *colon == '\t' || *colon == '\n' || *colon == '\r') colon++;
+        if (*colon == ':') { p = colon; break; }
+        p += nlen;
+    }
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    if (*p != '"') return NULL;
+    p++;
+    StrBuf b;
+    sb_init(&b);
+    if (!b.p) return NULL;
+    while (*p && *p != '"') {
+        if (*p == '\\' && p[1]) {
+            p++;
+            switch (*p) {
+            case 'n': sb_putc(&b, '\n'); break;
+            case 't': sb_putc(&b, '\t'); break;
+            case 'r': sb_putc(&b, '\r'); break;
+            case 'b': sb_putc(&b, '\b'); break;
+            case 'f': sb_putc(&b, '\f'); break;
+            case 'u': {
+                /* Basic BMP \uXXXX -> UTF-8 (surrogate pairs are rare here). */
+                unsigned cp = 0;
+                int ok = 1;
+                for (int k = 1; k <= 4; k++) {
+                    unsigned char h = (unsigned char)p[k];
+                    if (!isxdigit(h)) { ok = 0; break; }
+                    cp = (cp << 4) | (unsigned)(h <= '9' ? h - '0' : (tolower(h) - 'a' + 10));
+                }
+                if (ok) {
+                    if (cp < 0x80) sb_putc(&b, (char)cp);
+                    else if (cp < 0x800) {
+                        sb_putc(&b, (char)(0xC0 | (cp >> 6)));
+                        sb_putc(&b, (char)(0x80 | (cp & 0x3F)));
+                    } else {
+                        sb_putc(&b, (char)(0xE0 | (cp >> 12)));
+                        sb_putc(&b, (char)(0x80 | ((cp >> 6) & 0x3F)));
+                        sb_putc(&b, (char)(0x80 | (cp & 0x3F)));
+                    }
+                    p += 4;
+                } else {
+                    sb_putc(&b, 'u');
+                }
+                break;
+            }
+            default: sb_putc(&b, *p); break;
+            }
+            p++;
+        } else {
+            sb_putc(&b, *p++);
+        }
+    }
+    if (outlen) *outlen = b.len;
+    return b.p;
+}
+
+/* Parse a JSON string array (e.g. "attachments": ["/a", "/b"]). */
+static int json_get_str_array(const char *json, const char *key,
+                              char out[][1024], int maxn) {
+    char needle[128];
+    snprintf(needle, sizeof(needle), "\"%s\"", key);
+    size_t nlen = strlen(needle);
+    const char *p = json;
+    for (;;) {
+        p = strstr(p, needle);
+        if (!p) return 0;
+        const char *colon = p + nlen;
+        while (*colon == ' ' || *colon == '\t' || *colon == '\n' || *colon == '\r') colon++;
+        if (*colon == ':') { p = colon + 1; break; }
+        p += nlen;
+    }
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    if (*p != '[') return 0;
+    p++;
+    int count = 0;
+    while (*p && count < maxn) {
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == ',') p++;
+        if (*p != '"') break;
+        p++;
+        size_t oi = 0;
+        while (*p && *p != '"') {
+            if (*p == '\\' && p[1]) {
+                p++;
+                char c = *p;
+                if (c == 'n') c = '\n';
+                else if (c == 't') c = '\t';
+                else if (c == 'r') c = '\r';
+                if (oi + 1 < 1024) out[count][oi++] = c;
+                p++;
+            } else {
+                if (oi + 1 < 1024) out[count][oi++] = *p;
+                p++;
+            }
+        }
+        out[count][oi] = '\0';
+        if (*p == '"') p++;
+        if (oi > 0) count++;
+    }
+    return count;
+}
+
 /* ------------------------------------------------------------------ */
 /* Base64                                                              */
 /* ------------------------------------------------------------------ */
@@ -469,19 +657,215 @@ static char *b64_encode(const char *in) {
 }
 
 /* ------------------------------------------------------------------ */
-/* SMTP send                                                           */
+/* SMTP send (text + optional multipart/mixed base64 attachments)      */
 /* ------------------------------------------------------------------ */
 
-static int smtp_send(const Config *cfg, const char *to, const char *subject,
-                     const char *body) {
-    Conn c;
-    if (tls_connect_ex(&c, cfg->smtp_host, cfg->smtp_port, cfg->insecure_tls) != 0) return -1;
-    char *l = tls_readline(&c, 10000); free(l);
+#define SMTP_MAX_ATTACH 10
+#define SMTP_MAX_ATTACH_BYTES (10 * 1024 * 1024)
+#define SMTP_MAX_TOTAL_BYTES  (20 * 1024 * 1024)
 
+static int conn_write_bin(Conn *c, const void *data, size_t len) {
+    const char *p = (const char *)data;
+    size_t off = 0;
+    while (off < len) {
+        size_t chunk = len - off > 60000 ? 60000 : len - off;
+        int n = SSL_write(c->ssl, p + off, (int)chunk);
+        if (n <= 0) { ERR_clear_error(); return -1; }
+        off += (size_t)n;
+    }
+    return 0;
+}
+
+/* Stream body converting every line ending to CRLF and dot-stuffing lines
+ * that start with '.'. Each source line is written with a trailing CRLF. */
+static int smtp_write_body_crlf(Conn *c, const char *body) {
+    const char *p = body ? body : "";
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        if (len > 0 && p[len - 1] == '\r') len--;
+        if (len > 0 && p[0] == '.') {
+            if (conn_write_bin(c, ".", 1) != 0) return -1;
+        }
+        if (len > 0 && conn_write_bin(c, p, len) != 0) return -1;
+        if (conn_write_bin(c, "\r\n", 2) != 0) return -1;
+        if (!nl) break;
+        p = nl + 1;
+    }
+    return 0;
+}
+
+/* Base64 encode binary data into `out` (size >= ((n+2)/3)*4). No NUL. */
+static void b64_encode_raw(const unsigned char *in, size_t n, char *out) {
+    size_t i = 0, j = 0;
+    while (i + 2 < n) {
+        unsigned v = ((unsigned)in[i] << 16) | ((unsigned)in[i + 1] << 8) | in[i + 2];
+        out[j++] = b64tab[(v >> 18) & 63];
+        out[j++] = b64tab[(v >> 12) & 63];
+        out[j++] = b64tab[(v >> 6) & 63];
+        out[j++] = b64tab[v & 63];
+        i += 3;
+    }
+    if (n - i == 1) {
+        unsigned v = (unsigned)in[i] << 16;
+        out[j++] = b64tab[(v >> 18) & 63];
+        out[j++] = b64tab[(v >> 12) & 63];
+        out[j++] = '=';
+        out[j++] = '=';
+    } else if (n - i == 2) {
+        unsigned v = ((unsigned)in[i] << 16) | ((unsigned)in[i + 1] << 8);
+        out[j++] = b64tab[(v >> 18) & 63];
+        out[j++] = b64tab[(v >> 12) & 63];
+        out[j++] = b64tab[(v >> 6) & 63];
+        out[j++] = '=';
+    }
+}
+
+static const char *smtp_mime_by_ext(const char *path) {
+    const char *dot = strrchr(path, '.');
+    if (!dot) return "application/octet-stream";
+    if (!strcasecmp(dot, ".pdf")) return "application/pdf";
+    if (!strcasecmp(dot, ".zip")) return "application/zip";
+    if (!strcasecmp(dot, ".jpg") || !strcasecmp(dot, ".jpeg")) return "image/jpeg";
+    if (!strcasecmp(dot, ".png")) return "image/png";
+    if (!strcasecmp(dot, ".gif")) return "image/gif";
+    if (!strcasecmp(dot, ".webp")) return "image/webp";
+    if (!strcasecmp(dot, ".txt") || !strcasecmp(dot, ".log")) return "text/plain";
+    if (!strcasecmp(dot, ".csv")) return "text/csv";
+    if (!strcasecmp(dot, ".html") || !strcasecmp(dot, ".htm")) return "text/html";
+    if (!strcasecmp(dot, ".json")) return "application/json";
+    if (!strcasecmp(dot, ".xml")) return "application/xml";
+    if (!strcasecmp(dot, ".doc")) return "application/msword";
+    if (!strcasecmp(dot, ".docx")) return "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+    if (!strcasecmp(dot, ".xls")) return "application/vnd.ms-excel";
+    if (!strcasecmp(dot, ".xlsx")) return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+    if (!strcasecmp(dot, ".ppt")) return "application/vnd.ms-powerpoint";
+    if (!strcasecmp(dot, ".pptx")) return "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+    if (!strcasecmp(dot, ".mp3")) return "audio/mpeg";
+    if (!strcasecmp(dot, ".mp4")) return "video/mp4";
+    if (!strcasecmp(dot, ".md")) return "text/markdown";
+    return "application/octet-stream";
+}
+
+static void rfc2231_encode(const char *in, StrBuf *out) {
+    static const char hex[] = "0123456789ABCDEF";
+    for (const unsigned char *p = (const unsigned char *)in; *p; p++) {
+        unsigned char c = *p;
+        int safe = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                   (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~';
+        if (safe) sb_putc(out, (char)c);
+        else {
+            sb_putc(out, '%');
+            sb_putc(out, hex[c >> 4]);
+            sb_putc(out, hex[c & 15]);
+        }
+    }
+}
+
+static void ascii_filename_fallback(const char *src, char *out, size_t outsz) {
+    size_t oi = 0;
+    for (const unsigned char *p = (const unsigned char *)src; *p && oi + 1 < outsz; p++) {
+        unsigned char c = *p;
+        if (c < 32 || c >= 127 || c == '"' || c == '\\') out[oi++] = '_';
+        else out[oi++] = (char)c;
+    }
+    out[oi] = '\0';
+    if (!out[0]) snprintf(out, outsz, "attachment");
+}
+
+/* Encode a header value (e.g. Subject) as RFC 2047 UTF-8 base64 when it
+ * contains non-ASCII or control bytes; pure ASCII passes through with CR/LF
+ * flattened to spaces (prevents header injection). Chunks are split on
+ * UTF-8 boundaries at <= 45 raw bytes and emitted as adjacent encoded-words
+ * on one line, so no header folding is needed. */
+static void rfc2047_encode_header(const char *in, StrBuf *out) {
+    if (!in) return;
+    int need = 0;
+    for (const unsigned char *p = (const unsigned char *)in; *p; p++) {
+        if (*p >= 0x80 || *p < 0x20 || *p == 0x7f) { need = 1; break; }
+    }
+    if (!need) {
+        for (const char *p = in; *p; p++)
+            sb_putc(out, (*p == '\r' || *p == '\n') ? ' ' : *p);
+        return;
+    }
+    size_t n = strlen(in);
+    size_t i = 0;
+    int first = 1;
+    while (i < n) {
+        size_t end = i + 45;
+        if (end > n) end = n;
+        while (end > i && end < n && ((unsigned char)in[end] & 0xC0) == 0x80) end--;
+        if (end == i) end = (i + 1 < n) ? i + 1 : n;
+        char chunk[64];
+        size_t clen = 0;
+        for (size_t k = i; k < end; k++) {
+            unsigned char c = (unsigned char)in[k];
+            if (c == '\r' || c == '\n') c = ' ';
+            chunk[clen++] = (char)c;
+        }
+        chunk[clen] = '\0';
+        char *enc = b64_encode(chunk);
+        if (!first) sb_putc(out, ' ');
+        first = 0;
+        sb_add(out, "=?UTF-8?B?%s?=", enc ? enc : "");
+        free(enc);
+        i = end;
+    }
+}
+
+typedef struct {
+    char path[1024];
+    char name[512];
+    char ascii[512];
+    char mime[128];
+    off_t size;
+} SmtpAttach;
+
+static int smtp_prepare_attachments(char paths[][1024], int nattach, SmtpAttach *atts) {
+    if (nattach < 0 || nattach > SMTP_MAX_ATTACH) return -1;
+    off_t total = 0;
+    for (int i = 0; i < nattach; i++) {
+        struct stat st;
+        if (stat(paths[i], &st) != 0 || !S_ISREG(st.st_mode)) return -2 - i;
+        if (st.st_size > SMTP_MAX_ATTACH_BYTES) return -20 - i;
+        total += st.st_size;
+        if (total > SMTP_MAX_TOTAL_BYTES) return -40;
+        snprintf(atts[i].path, sizeof(atts[i].path), "%.1023s", paths[i]);
+        const char *base = strrchr(paths[i], '/');
+        base = base ? base + 1 : paths[i];
+        snprintf(atts[i].name, sizeof(atts[i].name), "%.511s", base);
+        for (char *q = atts[i].name; *q; q++) {
+            if ((unsigned char)*q < 32) *q = '_';
+        }
+        ascii_filename_fallback(atts[i].name, atts[i].ascii, sizeof(atts[i].ascii));
+        snprintf(atts[i].mime, sizeof(atts[i].mime), "%s", smtp_mime_by_ext(atts[i].name));
+        atts[i].size = st.st_size;
+    }
+    return 0;
+}
+
+static int smtp_send(const Config *cfg, const char *to, const char *subject,
+                     const char *body, char paths[][1024], int nattach) {
+    SmtpAttach *atts = NULL;
+    if (nattach > 0) {
+        atts = calloc((size_t)nattach, sizeof(SmtpAttach));
+        if (!atts) return -1;
+        if (smtp_prepare_attachments(paths, nattach, atts) != 0) {
+            free(atts);
+            return -1;
+        }
+    }
+    Conn c;
+    if (tls_connect_ex(&c, cfg->smtp_host, cfg->smtp_port, cfg->insecure_tls) != 0) {
+        free(atts);
+        return -1;
+    }
+    int rc = -1;
     char cmd[2048];
+    char *l = NULL;
     snprintf(cmd, sizeof(cmd), "EHLO %s\r\n", cfg->smtp_host[0] ? cfg->smtp_host : "localhost");
-    tls_write(&c, cmd);
-    /* Read EHLO multiline: lines starting with "250-" then "250 ". */
+    if (tls_write(&c, cmd) != 0) goto done;
     while ((l = tls_readline(&c, 10000)) != NULL) {
         int last = (strncmp(l, "250 ", 4) == 0);
         free(l);
@@ -489,16 +873,16 @@ static int smtp_send(const Config *cfg, const char *to, const char *subject,
     }
 
     if (cfg->smtp_port == 587) {
-        tls_write(&c, "STARTTLS\r\n");
+        if (tls_write(&c, "STARTTLS\r\n") != 0) goto done;
         l = tls_readline(&c, 10000); free(l);
         SSL_free(c.ssl);
         c.ssl = SSL_new(ctx_for(cfg->insecure_tls));
         if (!cfg->insecure_tls) maild_set_host(c.ssl, cfg->smtp_host);
         SSL_set_fd(c.ssl, c.fd);
-        if (SSL_connect(c.ssl) != 1) { ERR_clear_error(); tls_close(&c); return -1; }
+        if (SSL_connect(c.ssl) != 1) { ERR_clear_error(); goto done; }
         c.rlen = c.rpos = 0;
         snprintf(cmd, sizeof(cmd), "EHLO %s\r\n", cfg->smtp_host[0] ? cfg->smtp_host : "localhost");
-        tls_write(&c, cmd);
+        if (tls_write(&c, cmd) != 0) goto done;
         while ((l = tls_readline(&c, 10000)) != NULL) {
             int last = (strncmp(l, "250 ", 4) == 0);
             free(l);
@@ -511,16 +895,15 @@ static int smtp_send(const Config *cfg, const char *to, const char *subject,
     if (strcmp(cfg->auth_mode, "oauth2") == 0) {
         char *token = oauth2_access_token(cfg->tenant_id, cfg->client_id,
                                           cfg->oauth_scope, cfg->token_cache);
-        if (!token) { tls_close(&c); return -1; }
+        if (!token) goto done;
         char *xo = oauth2_xoauth2_string(user, token);
         free(token);
-        if (!xo) { tls_close(&c); return -1; }
-        /* SMTP: AUTH XOAUTH2 -> 334 -> base64 string -> 235 */
-        tls_write(&c, "AUTH XOAUTH2\r\n");
+        if (!xo) goto done;
+        if (tls_write(&c, "AUTH XOAUTH2\r\n") != 0) { free(xo); goto done; }
         l = tls_readline(&c, 10000); free(l);   /* 334 */
         if (xo[0]) {
             snprintf(cmd, sizeof(cmd), "%s\r\n", xo);
-            tls_write(&c, cmd);
+            if (tls_write(&c, cmd) != 0) { free(xo); goto done; }
         }
         free(xo);
         l = tls_readline(&c, 15000);
@@ -537,35 +920,93 @@ static int smtp_send(const Config *cfg, const char *to, const char *subject,
         auth_ok = l && strncmp(l, "235", 3) == 0;
         free(l);
     }
-    if (!auth_ok) { tls_close(&c); return -1; }
+    if (!auth_ok) goto done;
 
     snprintf(cmd, sizeof(cmd), "MAIL FROM:<%s>\r\n", cfg->email); tls_write(&c, cmd);
     l = tls_readline(&c, 10000); free(l);
     snprintf(cmd, sizeof(cmd), "RCPT TO:<%s>\r\n", to); tls_write(&c, cmd);
     l = tls_readline(&c, 10000); free(l);
-    tls_write(&c, "DATA\r\n"); l = tls_readline(&c, 10000); free(l);
+    if (tls_write(&c, "DATA\r\n") != 0) goto done;
+    l = tls_readline(&c, 10000);
+    if (!l || l[0] != '3') { free(l); goto done; }
+    free(l);
 
-    /* Headers start with a dot get escaped; body is written in chunks so a
-     * long reply is never truncated by a fixed buffer. */
-    snprintf(cmd, sizeof(cmd),
-             "From: %s\r\nTo: %s\r\nSubject: %s\r\n"
-             "MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n",
-             cfg->email, to, subject);
-    tls_write(&c, cmd);
-    /* Escape leading dots per SMTP transparent mode, in stream chunks. */
-    const char *p = body;
-    while (*p) {
-        const char *nl = strchr(p, '\n');
-        size_t seglen = nl ? (size_t)(nl - p + 1) : strlen(p);
-        if (seglen > 0 && *p == '.') tls_write(&c, ".");
-        SSL_write(c.ssl, p, (int)seglen);
-        p += seglen;
+    char boundary[80];
+    if (nattach > 0)
+        snprintf(boundary, sizeof(boundary), "----=_EmailBird_%ld_%d",
+                 (long)time(NULL), (int)(getpid() % 10000));
+
+    StrBuf hdr;
+    sb_init(&hdr);
+    if (!hdr.p) goto done;
+    sb_add(&hdr, "From: %s\r\nTo: %s\r\nSubject: ", cfg->email, to);
+    rfc2047_encode_header(subject, &hdr);
+    sb_add(&hdr, "\r\nMIME-Version: 1.0\r\n");
+    if (nattach == 0) {
+        sb_add(&hdr, "Content-Type: text/plain; charset=utf-8\r\n"
+                     "Content-Transfer-Encoding: 8bit\r\n\r\n");
+    } else {
+        sb_add(&hdr, "Content-Type: multipart/mixed; boundary=\"%s\"\r\n\r\n"
+                     "--%s\r\n"
+                     "Content-Type: text/plain; charset=utf-8\r\n"
+                     "Content-Transfer-Encoding: 8bit\r\n\r\n",
+               boundary, boundary);
     }
-    tls_write(&c, "\r\n.\r\n");
-    l = tls_readline(&c, 10000); free(l);
+    int wr = conn_write_bin(&c, hdr.p, hdr.len);
+    free(hdr.p);
+    if (wr != 0) goto done;
+    if (smtp_write_body_crlf(&c, body ? body : "") != 0) goto done;
+
+    for (int i = 0; i < nattach; i++) {
+        FILE *f = fopen(atts[i].path, "rb");
+        if (!f) goto done;
+        StrBuf h;
+        sb_init(&h);
+        if (!h.p) { fclose(f); goto done; }
+        sb_add(&h, "--%s\r\nContent-Type: %s; name=\"%s\"\r\n"
+                   "Content-Transfer-Encoding: base64\r\n"
+                   "Content-Disposition: attachment; filename=\"%s\"; filename*=UTF-8''",
+               boundary, atts[i].mime, atts[i].ascii, atts[i].ascii);
+        rfc2231_encode(atts[i].name, &h);
+        sb_add(&h, "\r\n\r\n");
+        wr = conn_write_bin(&c, h.p, h.len);
+        free(h.p);
+        if (wr != 0) { fclose(f); goto done; }
+        unsigned char inbuf[57 * 64];   /* 3648 bytes, multiple of 3 */
+        char enc[76 * 64 + 4];
+        int failed = 0;
+        size_t n;
+        while ((n = fread(inbuf, 1, sizeof(inbuf), f)) > 0) {
+            b64_encode_raw(inbuf, n, enc);
+            size_t elen = ((n + 2) / 3) * 4;
+            size_t off = 0;
+            while (off < elen) {
+                size_t chunk = elen - off > 76 ? 76 : elen - off;
+                if (conn_write_bin(&c, enc + off, chunk) != 0 ||
+                    conn_write_bin(&c, "\r\n", 2) != 0) { failed = 1; break; }
+                off += chunk;
+            }
+            if (failed) break;
+        }
+        int rd_err = ferror(f);
+        fclose(f);
+        if (failed || rd_err) goto done;
+    }
+    if (nattach > 0) {
+        char endb[128];
+        snprintf(endb, sizeof(endb), "--%s--\r\n", boundary);
+        if (conn_write_bin(&c, endb, strlen(endb)) != 0) goto done;
+    }
+    if (conn_write_bin(&c, ".\r\n", 3) != 0) goto done;
+    l = tls_readline(&c, 15000);
+    if (!l || l[0] != '2') { free(l); goto done; }
+    free(l);
     tls_write(&c, "QUIT\r\n");
+    rc = 0;
+done:
     tls_close(&c);
-    return 0;
+    free(atts);
+    return rc;
 }
 
 /* ------------------------------------------------------------------ */
@@ -587,6 +1028,40 @@ static void imap_leave_idle(ImapSession *s);
 static char *imap_cmd(ImapSession *s, const char *tag, const char *fmt, ...);
 static char *mime_decode_header(const char *in);
 
+/* Extract From/Subject from a FETCH BODY[HEADER.FIELDS] response.
+ * RFC 5322 folded headers are unfolded: a line starting with WSP continues
+ * the preceding field, so adjacent encoded-words stay adjacent and
+ * mime_decode_header() can join them. `raw` is modified in place. */
+static void unfold_header_fields(char *raw, char *from, size_t fcap,
+                                 char *subj, size_t scap) {
+    from[0] = 0; subj[0] = 0;
+    char *save = NULL;
+    int cur = 0;   /* 0 = none, 1 = From, 2 = Subject */
+    char *ln = strtok_r(raw, "\n", &save);
+    while (ln) {
+        size_t ll = strlen(ln);
+        while (ll > 0 && (ln[ll-1] == '\r' || ln[ll-1] == '\n')) ln[--ll] = 0;
+        if (!strncmp(ln, "From:", 5)) {
+            char *p = ln + 5; while (*p == ' ' || *p == '\t') p++;
+            snprintf(from, fcap, "%s", p);
+            cur = 1;
+        } else if (!strncmp(ln, "Subject:", 8)) {
+            char *p = ln + 8; while (*p == ' ' || *p == '\t') p++;
+            snprintf(subj, scap, "%s", p);
+            cur = 2;
+        } else if (cur != 0 && ll > 0 && (ln[0] == ' ' || ln[0] == '\t')) {
+            char *p = ln; while (*p == ' ' || *p == '\t') p++;
+            char *dst = (cur == 1) ? from : subj;
+            size_t cap = (cur == 1) ? fcap : scap;
+            size_t used = strlen(dst), add = strlen(p);
+            if (used + add + 1 < cap) memcpy(dst + used, p, add + 1);
+        } else if (ll == 0) {
+            cur = 0;   /* blank line ends the header block */
+        }
+        ln = strtok_r(NULL, "\n", &save);
+    }
+}
+
 /* Emit new-mail event plus a best-effort header (from/subject) so Luau can
  * show a meaningful notification. Works for both IDLE (QQ) and no-IDLE (126)
  * sessions: leave IDLE before FETCH, then resume it. */
@@ -603,23 +1078,8 @@ static void imap_send_newmail(ImapSession *s, int count) {
              "A9 FETCH %d (BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)])\r\n", count);
     char *r = imap_cmd(s, "A9", "%s", cmd);
     if (r) {
-        char subj[512] = "", from[512] = "";
-        char *save = NULL;
-        char *ln = strtok_r(r, "\n", &save);
-        while (ln) {
-            if (!strncmp(ln, "From:", 5)) {
-                char *p = ln + 5; while (*p == ' ' || *p == '\t') p++;
-                snprintf(from, sizeof(from), "%s", p);
-            } else if (!strncmp(ln, "Subject:", 8)) {
-                char *p = ln + 8; while (*p == ' ' || *p == '\t') p++;
-                snprintf(subj, sizeof(subj), "%s", p);
-            }
-            ln = strtok_r(NULL, "\n", &save);
-        }
-        /* Trim trailing CR, then MIME-decode encoded-words (=?utf-8?b?...?=). */
-        size_t n;
-        if ((n = strlen(from)) && from[n-1] == '\r') from[n-1] = 0;
-        if ((n = strlen(subj)) && subj[n-1] == '\r') subj[n-1] = 0;
+        char subj[1024] = "", from[1024] = "";
+        unfold_header_fields(r, from, sizeof(from), subj, sizeof(subj));
         char *dec_from = mime_decode_header(from);
         char *dec_subj = mime_decode_header(subj);
         if (dec_subj && dec_subj[0]) emit("mail_info", "subject", dec_subj);
@@ -651,6 +1111,21 @@ static void imap_leave_idle(ImapSession *s) {
     char *r = imap_read_until_tag(&s->c, "A3", 10000);
     free(r);
     s->idle_active = 0;
+}
+
+/* Strict parser for untagged "* <n> EXISTS" lines. Plain
+ * sscanf("* %d EXISTS") returns 1 even on "* 1 RECENT" because the trailing
+ * literal mismatch happens after the conversion, which previously let RECENT
+ * overwrite the real EXISTS count in baseline. Require EXISTS right after n. */
+static int parse_exists_line(const char *ln, int *out) {
+    int v = 0, n = 0;
+    if (!ln) return 0;
+    if (sscanf(ln, "* %d %n", &v, &n) != 1 || n <= 0) return 0;
+    const char *p = ln + n;
+    if (strncmp(p, "EXISTS", 6) != 0) return 0;
+    if (p[6] != '\0' && p[6] != '\r' && p[6] != '\n' && p[6] != ' ') return 0;
+    if (out) *out = v;
+    return 1;
 }
 
 static int imap_login_select(ImapSession *s, const Config *cfg, int quiet) {
@@ -724,7 +1199,7 @@ static int imap_login_select(ImapSession *s, const Config *cfg, int quiet) {
         char *ln = strtok_r(tmp, "\n", &save);
         while (ln) {
             int v = 0;
-            if (sscanf(ln, "* %d EXISTS", &v) == 1 && v > 0) base = v;
+            if (parse_exists_line(ln, &v) && v > 0) base = v;
             ln = strtok_r(NULL, "\n", &save);
         }
     }
@@ -737,13 +1212,23 @@ static int imap_login_select(ImapSession *s, const Config *cfg, int quiet) {
     return 0;
 }
 
+/* Update the EXISTS high-water mark. Returns 1 only when the count grew
+ * (a genuinely new arrival). A decrease rebases the mark so later arrivals
+ * are not swallowed by a stale peak after external deletions. */
+static int imap_note_exists(ImapSession *s, int m) {
+    if (m > s->last_count) {
+        s->last_count = m;
+        return 1;
+    }
+    if (m < s->last_count) s->last_count = m;
+    return 0;
+}
+
 /* Process one untagged line seen while IDLE. */
 static void imap_on_idle_line(ImapSession *s, const char *line) {
     int m = 0;
-    if (sscanf(line, "* %d EXISTS", &m) == 1 && m > s->last_count) {
-        s->last_count = m;
-        imap_send_newmail(s, m);
-    }
+    if (!parse_exists_line(line, &m)) return;
+    if (imap_note_exists(s, m)) imap_send_newmail(s, m);
 }
 
 /* ------------------------------------------------------------------ */
@@ -800,13 +1285,29 @@ static void rfc3501_date(int days_ago, char *buf, size_t cap) {
     snprintf(buf, cap, "%d-%s-%04d", tm.tm_mday, mon[tm.tm_mon], tm.tm_year + 1900);
 }
 
-/* Parse an RFC 2822 Date header's day/month/year into epoch seconds.
- * Returns 0 if unparseable. Used for newest-first sorting and display. */
+/* Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's
+ * civil-from-days inverse). Independent of the host timezone, so we can
+ * compute a true UTC epoch from a parsed date without timegm()/mktime(). */
+static long long civil_days_from_epoch(int y, int m, int d) {
+    y -= (m <= 2);
+    long long era = (y >= 0 ? y : y - 399) / 400;
+    unsigned yoe = (unsigned)(y - era * 400);
+    unsigned doy = (unsigned)((153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1);
+    unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + (long long)doe - 719468;
+}
+
+/* Parse an RFC 2822 Date header into epoch seconds (UTC).
+ * Handles "DD Mon YYYY HH:MM:SS ±HHMM" including the timezone offset;
+ * returns 0 if unparseable. Used for newest-first sorting.  The old version
+ * only read day/month/year and called mktime(), which (a) zeroed the time so
+ * same-day mails sorted arbitrarily and (b) ignored ±HHMM, so mails from
+ * other time zones were off by hours. */
 static time_t parse_header_date(const char *s) {
     if (!s) return 0;
     static const char *mon[12] = { "Jan","Feb","Mar","Apr","May","Jun",
                                    "Jul","Aug","Sep","Oct","Nov","Dec" };
-    /* Find "DD Mon YYYY" anywhere in the header (after optional weekday). */
+    /* Find "DD Mon YYYY HH:MM:SS TZ" anywhere (after optional weekday). */
     for (const char *p = s; *p; p++) {
         if (!isdigit((unsigned char)*p)) continue;
         int day = atoi(p);
@@ -825,33 +1326,52 @@ static time_t parse_header_date(const char *s) {
         if (!isdigit((unsigned char)*q)) continue;
         int year = atoi(q);
         if (year < 1970 || year > 2200) continue;
-        struct tm tm;
-        memset(&tm, 0, sizeof(tm));
-        tm.tm_mday = day; tm.tm_mon = m; tm.tm_year = year - 1900;
-        return mktime(&tm);
+        while (isdigit((unsigned char)*q)) q++;
+
+        /* Optional HH:MM:SS. */
+        int hh = 0, mi = 0, ss = 0;
+        while (*q==' '||*q=='\t') q++;
+        if (isdigit((unsigned char)*q) && isdigit((unsigned char)*(q+1)) && *(q+2)==':') {
+            hh = (q[0]-'0')*10 + (q[1]-'0');  q += 3;
+            mi = (q[0]-'0')*10 + (q[1]-'0');  q += 2;
+            if (*q==':') { q++; ss = (q[0]-'0')*10 + (q[1]-'0'); q += 2; }
+            if (hh > 23 || mi > 59 || ss > 59) { hh = mi = ss = 0; }
+        }
+
+        /* Timezone: ±HHMM (or ±HH:MM). RFC 2822 military/named zones are
+         * rare in practice; absent TZ we fall back to local mktime(). */
+        long tz_off = 0;              /* seconds EAST of UTC */
+        int have_tz = 0;
+        while (*q==' '||*q=='\t') q++;
+        if (*q=='+' || *q=='-') {
+            int sign = (*q=='+') ? 1 : -1; q++;
+            int th = (isdigit((unsigned char)q[0]) ? (q[0]-'0')*10 : 0)
+                   + (isdigit((unsigned char)q[1]) ? (q[1]-'0') : 0);
+            q += 2;
+            if (*q==':') q++;
+            int tm_ = (isdigit((unsigned char)q[0]) ? (q[0]-'0')*10 : 0)
+                    + (isdigit((unsigned char)q[1]) ? (q[1]-'0') : 0);
+            if (th <= 23 && tm_ <= 59) {
+                tz_off = (long)(th * 3600 + tm_ * 60) * sign;
+                have_tz = 1;
+            }
+        }
+
+        if (!have_tz) {
+            /* 无时区：按本地挂钟时间解析（旧行为兜底）。 */
+            struct tm tm;
+            memset(&tm, 0, sizeof(tm));
+            tm.tm_mday = day; tm.tm_mon = m; tm.tm_year = year - 1900;
+            tm.tm_hour = hh; tm.tm_min = mi; tm.tm_sec = ss;
+            return mktime(&tm);
+        }
+        /* 有时区：把挂钟时刻当作 UTC 直接换算，再减去邮件时区偏移。
+         * 结果与本机时区无关，跨时区邮件排序正确。 */
+        long long days = civil_days_from_epoch(year, m + 1, day);
+        time_t as_utc = (time_t)(days * 86400LL + hh * 3600 + mi * 60 + ss);
+        return as_utc - tz_off;
     }
     return 0;
-}
-
-/* Growable JSON string buffer. */
-typedef struct { char *p; size_t len, cap; } StrBuf;
-static void sb_init(StrBuf *b) { b->cap = 8192; b->len = 0; b->p = malloc(b->cap); }
-static void sb_add(StrBuf *b, const char *fmt, ...) {
-    if (!b->p) return;
-    va_list ap;
-    va_start(ap, fmt);
-    int need = vsnprintf(b->p + b->len, b->cap - b->len, fmt, ap);
-    va_end(ap);
-    if (need < 0) return;
-    if ((size_t)need >= b->cap - b->len) {
-        while ((size_t)need >= b->cap - b->len) b->cap *= 2;
-        b->p = realloc(b->p, b->cap);
-        if (!b->p) return;
-        va_start(ap, fmt);
-        vsnprintf(b->p + b->len, b->cap - b->len, fmt, ap);
-        va_end(ap);
-    }
-    b->len += (size_t)need;
 }
 
 /* ------------------------------------------------------------------ */
@@ -966,11 +1486,27 @@ static void decode_entities(StrBuf *b) {
 
 static void decode_numeric_entities(StrBuf *b);  /* forward decl */
 
-/* Strip HTML tags and scripts/styles, keeping readable text. */
+/* Break the output at an HTML block boundary. blank=1 leaves an empty line
+ * (paragraph-level elements); subsequent normalize_body_text() collapses runs
+ * of empty lines to at most one. */
+static void html_break(StrBuf *b, int *pending_space, int blank) {
+    if (!b || !b->p) return;
+    *pending_space = 0;
+    if (b->len == 0) return;
+    if (b->p[b->len - 1] != '\n') sb_putc(b, '\n');
+    if (blank) sb_putc(b, '\n');
+}
+
+/* Strip HTML tags and scripts/styles, keeping readable text.
+ * Whitespace follows HTML layout rules: runs of spaces/tabs/newlines in the
+ * source collapse to a single space, block elements produce line/paragraph
+ * breaks, and leading/trailing spaces of every line are removed. This keeps
+ * indented marketing HTML from turning into hundreds of blank lines. */
 static char *html_to_text(const char *in) {
     StrBuf b; sb_init(&b);
     if (!b.p) return NULL;
     int skip = 0;   /* inside <script>/<style> */
+    int pending_space = 0;
     for (const char *p = in; *p; ) {
         if (*p == '<') {
             const char *q = p + 1;
@@ -984,12 +1520,42 @@ static char *html_to_text(const char *in) {
                 (nlen == 5 && strncasecmp(name, "style", 5) == 0)) {
                 skip = closing ? 0 : 1;
             }
-            if ((nlen == 2 && strncasecmp(name, "br", 2) == 0) ||
-                (nlen == 3 && strncasecmp(name, "div", 3) == 0) ||
-                (nlen == 1 && strncasecmp(name, "p", 1) == 0) ||
-                (nlen == 5 && strncasecmp(name, "table", 5) == 0) ||
-                (nlen == 2 && strncasecmp(name, "tr", 2) == 0)) {
-                if (!skip && (b.len == 0 || b.p[b.len-1] != '\n')) sb_add(&b, "\n");
+            if (!skip) {
+                int is_br   = (nlen == 2 && strncasecmp(name, "br", 2) == 0);
+                int is_cell = (nlen == 2 && (strncasecmp(name, "td", 2) == 0 ||
+                                             strncasecmp(name, "th", 2) == 0));
+                int is_para = (nlen == 1 && strncasecmp(name, "p", 1) == 0) ||
+                              (nlen == 5 && strncasecmp(name, "table", 5) == 0) ||
+                              (nlen == 2 && strncasecmp(name, "ul", 2) == 0) ||
+                              (nlen == 2 && strncasecmp(name, "ol", 2) == 0) ||
+                              (nlen == 2 && strncasecmp(name, "hr", 2) == 0) ||
+                              (nlen == 2 && (name[0] | 32) == 'h' &&
+                               strchr("123456", name[1]) != NULL) ||
+                              (nlen == 10 && strncasecmp(name, "blockquote", 10) == 0) ||
+                              (nlen == 7 && strncasecmp(name, "section", 7) == 0) ||
+                              (nlen == 7 && strncasecmp(name, "article", 7) == 0) ||
+                              (nlen == 6 && (strncasecmp(name, "header", 6) == 0 ||
+                                             strncasecmp(name, "footer", 6) == 0)) ||
+                              (nlen == 6 && strncasecmp(name, "center", 6) == 0) ||
+                              (nlen == 3 && strncasecmp(name, "pre", 3) == 0);
+                int is_line = (nlen == 3 && strncasecmp(name, "div", 3) == 0) ||
+                              (nlen == 2 && strncasecmp(name, "tr", 2) == 0) ||
+                              (nlen == 2 && strncasecmp(name, "li", 2) == 0) ||
+                              (nlen == 2 && (strncasecmp(name, "dt", 2) == 0 ||
+                                             strncasecmp(name, "dd", 2) == 0)) ||
+                              (nlen == 7 && strncasecmp(name, "caption", 7) == 0);
+                if (is_br) {
+                    /* Each <br> forces a newline even if one is already pending,
+                     * so <br><br> still yields a paragraph gap. */
+                    pending_space = 0;
+                    sb_putc(&b, '\n');
+                } else if (is_para) {
+                    html_break(&b, &pending_space, 1);
+                } else if (is_line) {
+                    html_break(&b, &pending_space, 0);
+                } else if (is_cell) {
+                    pending_space = 1;
+                }
             }
             /* jump to '>' (respect quotes minimally) */
             const char *gt = strchr(p, '>');
@@ -997,12 +1563,21 @@ static char *html_to_text(const char *in) {
             continue;
         }
         if (!skip) {
-            if (b.len + 2 > b.cap) { while (b.len + 2 > b.cap) b.cap *= 2; b.p = realloc(b.p, b.cap); if (!b.p) return NULL; }
-            b.p[b.len++] = *p;
+            unsigned char c = (unsigned char)*p;
+            if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v') {
+                pending_space = 1;
+            } else {
+                if (pending_space && b.len > 0 &&
+                    b.p[b.len - 1] != '\n' && b.p[b.len - 1] != ' ') {
+                    sb_putc(&b, ' ');
+                }
+                pending_space = 0;
+                sb_putc(&b, (char)c);
+            }
         }
         p++;
     }
-    b.p[b.len] = '\0';
+    if (b.p) b.p[b.len] = '\0';
     decode_entities(&b);
     decode_numeric_entities(&b);
     return b.p;
@@ -1127,6 +1702,7 @@ static void decode_numeric_entities(StrBuf *b) {
         sb_add(&out, "%c", src[i]);
         i++;
     }
+    if (out.p) out.p[out.len] = '\0';
     free(b->p);
     b->p = out.p; b->len = out.len; b->cap = out.cap;
 }
@@ -1178,6 +1754,73 @@ static char *strip_inline_html(const char *in) {
     decode_entities(&b);
     decode_numeric_entities(&b);
     return b.p;
+}
+
+/* Normalize extracted mail text for display:
+ * - CRLF/CR -> LF
+ * - trim spaces/tabs and UTF-8 NBSP at both ends of each line
+ * - collapse runs of spaces/tabs/NBSP inside a line to one space
+ * - collapse runs of blank lines to one and drop leading/trailing blank lines
+ * Returns a malloc'd string and frees the input. */
+static char *normalize_body_text(char *in) {
+    if (!in) return NULL;
+    StrBuf out; sb_init(&out);
+    if (!out.p) { return in; }
+    const char *p = in;
+    int pending_blank = 0;
+    int wrote_any = 0;
+    while (*p) {
+        const char *eol = strchr(p, '\n');
+        const char *start = eol ? eol : p + strlen(p);
+        const char *end = start;
+        if (end > p && end[-1] == '\r') end--;
+        /* trim leading whitespace (ASCII spaces/tabs, UTF-8 NBSP U+00A0) */
+        const char *s = p;
+        while (s < end) {
+            unsigned char c = (unsigned char)*s;
+            if (c == ' ' || c == '\t' || c == '\r') { s++; continue; }
+            if (c == 0xC2 && s + 1 < end && (unsigned char)s[1] == 0xA0) { s += 2; continue; }
+            break;
+        }
+        /* trim trailing whitespace */
+        const char *e = end;
+        while (e > s) {
+            unsigned char c = (unsigned char)e[-1];
+            if (c == ' ' || c == '\t' || c == '\r') { e--; continue; }
+            if (e - s >= 2 && (unsigned char)e[-2] == 0xC2 &&
+                (unsigned char)e[-1] == 0xA0) { e -= 2; continue; }
+            break;
+        }
+        if (e <= s) {
+            if (wrote_any) pending_blank = 1;
+        } else {
+            if (wrote_any) {
+                sb_putc(&out, '\n');
+                if (pending_blank) sb_putc(&out, '\n');
+            }
+            pending_blank = 0;
+            int prev_space = 0;
+            for (const char *q = s; q < e; ) {
+                unsigned char c = (unsigned char)*q;
+                if (c == ' ' || c == '\t') {
+                    if (!prev_space) sb_putc(&out, ' ');
+                    prev_space = 1; q++;
+                } else if (c == 0xC2 && q + 1 < e && (unsigned char)q[1] == 0xA0) {
+                    if (!prev_space) sb_putc(&out, ' ');
+                    prev_space = 1; q += 2;
+                } else {
+                    sb_putc(&out, (char)c);
+                    prev_space = 0; q++;
+                }
+            }
+            wrote_any = 1;
+        }
+        if (!eol) break;
+        p = eol + 1;
+    }
+    if (out.p) out.p[out.len] = '\0';
+    free(in);
+    return out.p;
 }
 
 /* One mail summary used for newest-first sorting. */
@@ -1357,239 +2000,684 @@ static void emit_mail_list(ImapSession *s, const Config *cfg) {
     free(r);
 }
 
-/* Extract a readable UTF-8 body from a raw IMAP FETCH literal (whole RFC822
- * message). Prefers text/plain; falls back to text/html stripped of tags.
- * Handles quoted-printable / base64 and multipart/alternative. */
-static char *extract_mail_body(const char *fetch) {
-    if (!fetch) return NULL;
-    /* Step 1: skip the FETCH status line (ends at first '\n'). */
-    const char *msg = strchr(fetch, '\n');
-    if (!msg) return NULL;
-    msg++;  /* start of RFC822 headers */
+/* ------------------------------------------------------------------ */
+/* Recursive MIME parser (RFC 2045/2046/2231)                          */
+/* Handles nested multipart trees, selects the best body part,        */
+/* collects HTML image URLs and lists/decodes attachments.            */
+/* ------------------------------------------------------------------ */
 
-    /* Step 2: truncate trailing IMAP framing: "\n)\n<TAG> ..." */
-    char *work = strdup(msg);
-    if (!work) return NULL;
-    char *close = strstr(work, "\n)\n");
-    if (close) *close = '\0';
+typedef struct {
+    char type[128];       /* lowercased "type/subtype" */
+    char disp[32];        /* lowercased disposition type */
+    char cte[24];         /* lowercased transfer encoding */
+    char charset[64];     /* lowercased text charset, e.g. "gbk" */
+    char boundary[256];
+    char filename[512];   /* decoded UTF-8 basename ("" when absent) */
+    int has_cid;
+} MimeHeaders;
 
-    /* Step 3: split headers from body at first blank line ("\n\n"). */
-    char *sep = strstr(work, "\n\n");
-    if (!sep) { free(work); return NULL; }
-    char *headers = work;
-    char *body = sep + 2;
-    *sep = '\0';
+typedef struct {
+    char name[512];
+    size_t size;
+    char mime[128];
+} MimeAttachment;
 
-    /* Step 4: find multipart boundary. */
-    char boundary[256] = "";
-    {
-        char *b = strstr(headers, "boundary=");
-        if (b) {
-            b += 9;
-            if (*b == '"') b++;
-            size_t i = 0;
-            while (*b && *b != '"' && *b != ';' && *b != '\r' && *b != '\n' && i < sizeof(boundary)-1) {
-                boundary[i++] = *b++;
-            }
-            boundary[i] = '\0';
+typedef struct {
+    char *plain;          /* decoded text/plain, inline HTML stripped */
+    char *html_raw;       /* first decoded text/html */
+    StrBuf img_arr;       /* JSON array string of image URLs */
+    int img_count;
+    MimeAttachment *atts;
+    int att_count;
+    int att_cap;
+    int extract_index;    /* >= 0: capture that attachment's bytes */
+    unsigned char *extracted;
+    size_t extracted_len;
+    int found;
+} MimeCtx;
+
+/* Locate the blank line separating headers from body. Accepts CRLF and LF.
+ * Returns 1 and sets *hdrlen "bodyoffset when found. */
+static int find_header_split(const char *buf, size_t len, size_t *hdrlen, size_t *bodyoff) {
+    for (size_t i = 0; i < len; i++) {
+        if (buf[i] != '\n') continue;
+        if (i + 1 < len && buf[i + 1] == '\n') {
+            *hdrlen = i; *bodyoff = i + 2; return 1;
+        }
+        if (i + 2 < len && buf[i + 1] == '\r' && buf[i + 2] == '\n') {
+            *hdrlen = i; *bodyoff = i + 3; return 1;
         }
     }
+    return 0;
+}
 
-    char *result = NULL;
+/* Return a malloc'd, unfolded value of the named header (or NULL). */
+static char *mime_header_raw(const char *hdr, size_t hlen, const char *name) {
+    size_t nlen = strlen(name);
+    size_t i = 0;
+    while (i < hlen) {
+        size_t ls = i;
+        while (i < hlen && hdr[i] != '\n') i++;
+        size_t le = i;
+        if (i < hlen && hdr[i] == '\n') i++;
+        if (le > ls && hdr[le - 1] == '\r') le--;
+        if (le - ls > nlen && strncasecmp(hdr + ls, name, nlen) == 0 && hdr[ls + nlen] == ':') {
+            StrBuf b; sb_init(&b);
+            if (!b.p) return NULL;
+            size_t vs = ls + nlen + 1;
+            while (vs < le && (hdr[vs] == ' ' || hdr[vs] == '\t')) vs++;
+            for (size_t k = vs; k < le; k++) sb_putc(&b, hdr[k]);
+            /* Unfold continuation lines (leading WSP belongs to the header). */
+            size_t j = i;
+            while (j < hlen && (hdr[j] == ' ' || hdr[j] == '\t')) {
+                size_t ce = j;
+                while (ce < hlen && hdr[ce] != '\n') ce++;
+                size_t cee = ce;
+                if (cee > j && hdr[cee - 1] == '\r') cee--;
+                sb_putc(&b, ' ');
+                for (size_t k = j; k < cee; k++) sb_putc(&b, hdr[k]);
+                j = (ce < hlen) ? ce + 1 : ce;
+            }
+            while (b.len > 0 && (b.p[b.len - 1] == ' ' || b.p[b.len - 1] == '\t' ||
+                                 b.p[b.len - 1] == '\r' || b.p[b.len - 1] == '\n'))
+                b.p[--b.len] = '\0';
+            return b.p;
+        }
+    }
+    return NULL;
+}
 
-    if (boundary[0]) {
-        /* Walk parts split by "--boundary". */
-        char delim[300];
-        snprintf(delim, sizeof(delim), "--%s", boundary);
-        char *cursor = body;
-        while (!result && cursor && *cursor) {
-            char *start = strstr(cursor, delim);
-            if (!start) break;
-            start += strlen(delim);
-            if (start[0] == '-' && start[1] == '-') break; /* closing boundary */
-            /* skip to end of boundary line */
-            char *bol = strchr(start, '\n');
-            if (!bol) break;
-            char *phead = bol + 1;
-            char *psep = strstr(phead, "\n\n");
-            if (!psep) break;
-            char *pbody = psep + 2;
-            size_t hlen = (size_t)(psep - phead);
-            char *pheaders = malloc(hlen + 1);
-            if (!pheaders) break;
-            memcpy(pheaders, phead, hlen); pheaders[hlen] = '\0';
-            /* part end = next delimiter */
-            char *next = strstr(pbody, delim);
-            size_t plen = next ? (size_t)(next - pbody) : strlen(pbody);
-            int is_plain = strstr(pheaders, "Content-Type: text/plain") ||
-                           strstr(pheaders, "content-type: text/plain") ||
-                           strstr(pheaders, "Content-Type:text/plain");
-            int is_html  = strstr(pheaders, "Content-Type: text/html") ||
-                           strstr(pheaders, "content-type: text/html") ||
-                           strstr(pheaders, "Content-Type:text/html");
-            int cte_b64 = strstr(pheaders, "base64") != NULL;
-            int cte_qp  = strstr(pheaders, "quoted-printable") != NULL;
-            if (is_plain || is_html) {
-                char *dec = NULL;
-                if (cte_b64) dec = b64_decode(pbody, plen);
-                else if (cte_qp) dec = qp_decode(pbody, plen);
-                else { dec = malloc(plen + 1); if (dec) { memcpy(dec, pbody, plen); dec[plen] = '\0'; } }
-                if (dec) {
-                    if (is_html) {
-                        char *txt = html_to_text(dec);
-                        free(dec);
-                        dec = txt;
-                    } else {
-                        /* text/plain may still embed literal HTML tags
-                         * (marketing mail). Strip only known tags, keep URLs. */
-                        char *txt = strip_inline_html(dec);
-                        free(dec);
-                        dec = txt;
+/* Extract parameter `key` from a header value (params follow ';'). */
+static int mime_param_raw(const char *val, const char *key, char *out, size_t outsz) {
+    if (!val || !key || outsz == 0) return 0;
+    size_t klen = strlen(key);
+    const char *p = val;
+    while ((p = strchr(p, ';')) != NULL) {
+        p++;
+        while (*p == ' ' || *p == '\t') p++;
+        if (strncasecmp(p, key, klen) == 0) {
+            const char *q = p + klen;
+            while (*q == ' ' || *q == '\t') q++;
+            if (*q == '=') {
+                q++;
+                while (*q == ' ' || *q == '\t') q++;
+                size_t oi = 0;
+                if (*q == '"') {
+                    q++;
+                    while (*q && *q != '"' && oi + 1 < outsz) {
+                        if (*q == '\\' && q[1]) q++;
+                        out[oi++] = *q++;
                     }
-                    /* strip trailing "\r\n" from QP decode etc. */
-                    while (dec && dec[0]) {
-                        size_t dl = strlen(dec);
-                        if (dl && (dec[dl-1] == '\n' || dec[dl-1] == '\r')) dec[dl-1] = '\0';
-                        else break;
-                    }
-                    if (dec && dec[0]) result = dec;
-                    else free(dec);
+                } else {
+                    while (*q && *q != ';' && *q != ' ' && *q != '\t' &&
+                           *q != '\r' && *q != '\n' && oi + 1 < outsz)
+                        out[oi++] = *q++;
+                }
+                out[oi] = '\0';
+                return oi > 0;
+            }
+        }
+    }
+    return 0;
+}
+
+/* RFC 2231 extended parameter: charset'lang'percent-encoded bytes. */
+static char *rfc2231_decode(const char *in) {
+    const char *p = in;
+    const char *q1 = strchr(p, '\'');
+    if (q1) {
+        const char *q2 = strchr(q1 + 1, '\'');
+        if (q2) p = q2 + 1;
+    }
+    StrBuf b; sb_init(&b);
+    if (!b.p) return NULL;
+    while (*p) {
+        if (*p == '%' && isxdigit((unsigned char)p[1]) && isxdigit((unsigned char)p[2])) {
+            char h[3] = { p[1], p[2], 0 };
+            sb_putc(&b, (char)strtoul(h, NULL, 16));
+            p += 3;
+        } else {
+            sb_putc(&b, *p++);
+        }
+    }
+    return b.p;
+}
+
+static void sanitize_mime_filename(char *s) {
+    if (!s || !s[0]) return;
+    char *slash = strrchr(s, '/');
+    char *bs = strrchr(s, '\\');
+    char *base = s;
+    if (slash && slash + 1 > base) base = slash + 1;
+    if (bs && bs + 1 > base) base = bs + 1;
+    if (base != s) memmove(s, base, strlen(base) + 1);
+    char *w = s;
+    for (char *r = s; *r; r++) {
+        if ((unsigned char)*r >= 32 && (unsigned char)*r != 127) *w++ = *r;
+    }
+    *w = '\0';
+}
+
+static void mime_extract_filename(const char *ct, const char *cd, MimeHeaders *mh) {
+    char raw[1024] = "";
+    char *decoded = NULL;
+    if (cd && mime_param_raw(cd, "filename*", raw, sizeof(raw))) {
+        decoded = rfc2231_decode(raw);
+    } else if (cd && mime_param_raw(cd, "filename", raw, sizeof(raw))) {
+        if (strstr(raw, "=?")) decoded = mime_decode_header(raw);
+        else decoded = strdup(raw);
+    } else if (ct && mime_param_raw(ct, "name*", raw, sizeof(raw))) {
+        decoded = rfc2231_decode(raw);
+    } else if (ct && mime_param_raw(ct, "name", raw, sizeof(raw))) {
+        if (strstr(raw, "=?")) decoded = mime_decode_header(raw);
+        else decoded = strdup(raw);
+    }
+    if (decoded) {
+        sanitize_mime_filename(decoded);
+        if (decoded[0]) snprintf(mh->filename, sizeof(mh->filename), "%s", decoded);
+        free(decoded);
+    }
+}
+
+static void parse_mime_headers(const char *hdr, size_t hlen, MimeHeaders *mh) {
+    memset(mh, 0, sizeof(*mh));
+    strcpy(mh->type, "text/plain");
+    char *ct = mime_header_raw(hdr, hlen, "Content-Type");
+    char *cd = mime_header_raw(hdr, hlen, "Content-Disposition");
+    char *ce = mime_header_raw(hdr, hlen, "Content-Transfer-Encoding");
+    char *cid = mime_header_raw(hdr, hlen, "Content-ID");
+    if (cid) { mh->has_cid = 1; free(cid); }
+    if (ct) {
+        const char *semi = strchr(ct, ';');
+        size_t tlen = semi ? (size_t)(semi - ct) : strlen(ct);
+        while (tlen > 0 && (ct[tlen - 1] == ' ' || ct[tlen - 1] == '\t')) tlen--;
+        size_t ti = 0;
+        while (ti < tlen && ti + 1 < sizeof(mh->type)) {
+            mh->type[ti] = (char)tolower((unsigned char)ct[ti]);
+            ti++;
+        }
+        mh->type[ti] = '\0';
+        mime_param_raw(ct, "boundary", mh->boundary, sizeof(mh->boundary));
+        /* Remember the text charset so body bytes can be converted to UTF-8
+         * before being emitted as JSON. Without this, GBK/GB2312 messages
+         * (common for system bounce notices from Chinese mail servers) carry
+         * raw non-UTF-8 bytes into the JSON event, which the Luau json.decode
+         * rejects — the event is dropped and the mail appears unopenable. */
+        char cs[64] = "";
+        if (mime_param_raw(ct, "charset", cs, sizeof(cs))) {
+            size_t ci = 0;
+            for (const char *q = cs; *q && ci + 1 < sizeof(mh->charset); q++)
+                mh->charset[ci++] = (char)tolower((unsigned char)*q);
+            mh->charset[ci] = '\0';
+        }
+    }
+    if (cd) {
+        const char *p = cd;
+        while (*p == ' ' || *p == '\t') p++;
+        size_t di = 0;
+        while (*p && *p != ';' && *p != ' ' && *p != '\t' && di + 1 < sizeof(mh->disp))
+            mh->disp[di++] = (char)tolower((unsigned char)*p++);
+        mh->disp[di] = '\0';
+    }
+    if (ce) {
+        const char *p = ce;
+        while (*p == ' ' || *p == '\t') p++;
+        size_t ei = 0;
+        while (*p && *p != ';' && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n' &&
+               ei + 1 < sizeof(mh->cte))
+            mh->cte[ei++] = (char)tolower((unsigned char)*p++);
+        mh->cte[ei] = '\0';
+    }
+    mime_extract_filename(ct, cd, mh);
+    free(ct); free(cd); free(ce);
+}
+
+static unsigned char *bytes_to_cstr(const unsigned char *b, size_t n) {
+    char *s = malloc(n + 1);
+    if (!s) return NULL;
+    memcpy(s, b, n);
+    s[n] = '\0';
+    return (unsigned char *)s;
+}
+
+/* Decode a leaf body according to Content-Transfer-Encoding. Binary safe. */
+static unsigned char *mime_decode_bytes(const char *body, size_t blen, const char *cte, size_t *outlen) {
+    *outlen = 0;
+    if (strcasecmp(cte, "base64") == 0) {
+        size_t cap = blen * 3 / 4 + 8;
+        unsigned char *out = malloc(cap);
+        if (!out) return NULL;
+        size_t olen = 0;
+        int quad[4], qi = 0;
+        for (size_t i = 0; i < blen; i++) {
+            unsigned char c = (unsigned char)body[i];
+            if (c == '=') break;
+            int v = b64val(c);
+            if (v < 0) continue;
+            quad[qi++] = v;
+            if (qi == 4) {
+                unsigned v3 = ((unsigned)quad[0] << 18) | ((unsigned)quad[1] << 12) |
+                              ((unsigned)quad[2] << 6) | (unsigned)quad[3];
+                out[olen++] = (unsigned char)((v3 >> 16) & 0xff);
+                out[olen++] = (unsigned char)((v3 >> 8) & 0xff);
+                out[olen++] = (unsigned char)(v3 & 0xff);
+                qi = 0;
+            }
+        }
+        if (qi >= 2) {
+            unsigned v3 = ((unsigned)quad[0] << 18) | ((unsigned)quad[1] << 12);
+            out[olen++] = (unsigned char)((v3 >> 16) & 0xff);
+            if (qi == 3) {
+                v3 |= ((unsigned)quad[2] << 6);
+                out[olen++] = (unsigned char)((v3 >> 8) & 0xff);
+            }
+        }
+        *outlen = olen;
+        return out;
+    }
+    if (strcasecmp(cte, "quoted-printable") == 0) {
+        unsigned char *out = malloc(blen + 4);
+        if (!out) return NULL;
+        size_t olen = 0;
+        for (size_t i = 0; i < blen; i++) {
+            if (body[i] == '=') {
+                if (i + 2 < blen && isxdigit((unsigned char)body[i + 1]) &&
+                    isxdigit((unsigned char)body[i + 2])) {
+                    char h[3] = { body[i + 1], body[i + 2], 0 };
+                    out[olen++] = (unsigned char)strtoul(h, NULL, 16);
+                    i += 2;
+                    continue;
+                }
+                if (i + 1 < blen && body[i + 1] == '\r') {
+                    i += 1;
+                    if (i + 1 < blen && body[i + 1] == '\n') i += 1;
+                    continue;
+                }
+                if (i + 1 < blen && body[i + 1] == '\n') { i += 1; continue; }
+                continue;
+            }
+            out[olen++] = (unsigned char)body[i];
+        }
+        *outlen = olen;
+        return out;
+    }
+    unsigned char *out = malloc(blen + 1);
+    if (!out) return NULL;
+    memcpy(out, body, blen);
+    out[blen] = 0;
+    *outlen = blen;
+    return out;
+}
+
+static void collect_html_images(const char *html, StrBuf *arr, int *count) {
+    if (!html || !arr || !arr->p) return;
+    const char *p = html;
+    while ((p = strstr(p, "src")) != NULL) {
+        const char *q = p + 3;
+        while (*q == ' ' || *q == '=' || *q == '"' || *q == '\'') q++;
+        if (strncmp(q, "http://", 7) && strncmp(q, "https://", 8)) { p = q; continue; }
+        const char *e = q;
+        while (*e && *e != '"' && *e != '\'' && *e != '>' && *e != ' ' && *e != '\r' && *e != '\n') e++;
+        size_t ulen = (size_t)(e - q);
+        if (ulen > 12 && ulen < 1024) {
+            char url[1050];
+            memcpy(url, q, ulen);
+            url[ulen] = '\0';
+            int skip = 0;
+            if (strstr(url, "trk?") || strstr(url, "/track") || strstr(url, "pixel")) skip = 1;
+            if (strstr(url, "1x1") || strstr(url, "1%78")) skip = 1;
+            if (!skip) {
+                int dup = 0;
+                const char *existing = arr->p + 1;
+                for (int k = 0; k < *count && existing; k++) {
+                    if (strstr(existing, url)) { dup = 1; break; }
+                    const char *cm = strchr(existing, ',');
+                    existing = cm ? cm + 1 : NULL;
+                }
+                if (!dup && *count < 12) {
+                    char eu[6300];
+                    json_escape(url, eu, sizeof(eu));
+                    sb_add(arr, "%s\"%s\"", *count ? "," : "", eu);
+                    (*count)++;
                 }
             }
-            free(pheaders);
-            cursor = next ? next + strlen(delim) : NULL;
         }
+        p = e;
+    }
+}
+
+static int find_boundary_line(const char *start, const char *end, const char *boundary,
+                              const char **line_start, const char **next_line, int *closing) {
+    size_t blen = strlen(boundary);
+    const char *p = start;
+    while (p < end) {
+        const char *ls = p;
+        const char *nl = memchr(p, '\n', (size_t)(end - p));
+        const char *le = nl ? nl : end;
+        size_t ll = (size_t)(le - ls);
+        if (ll > 0 && ls[ll - 1] == '\r') ll--;
+        if (ll >= blen + 2 && ls[0] == '-' && ls[1] == '-' &&
+            strncmp(ls + 2, boundary, blen) == 0) {
+            const char *after = ls + 2 + blen;
+            const char *line_end = ls + ll;
+            while (after < line_end && (*after == ' ' || *after == '\t')) after++;
+            int close = (after + 1 < line_end && after[0] == '-' && after[1] == '-');
+            if (close || after == line_end) {
+                *line_start = ls;
+                *next_line = nl ? nl + 1 : end;
+                *closing = close;
+                return 1;
+            }
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    return 0;
+}
+
+static const char *mime_ext_by_type(const char *type) {
+    if (strstr(type, "pdf")) return ".pdf";
+    if (strstr(type, "zip")) return ".zip";
+    if (strstr(type, "jpeg") || strstr(type, "jpg")) return ".jpg";
+    if (strstr(type, "png")) return ".png";
+    if (strstr(type, "gif")) return ".gif";
+    if (strstr(type, "webp")) return ".webp";
+    if (strstr(type, "msword")) return ".doc";
+    if (strstr(type, "spreadsheetml")) return ".xlsx";
+    if (strstr(type, "presentationml")) return ".pptx";
+    if (strstr(type, "text/plain")) return ".txt";
+    if (strstr(type, "text/csv")) return ".csv";
+    if (strstr(type, "text/html")) return ".html";
+    return ".bin";
+}
+
+static void mime_walk(const char *hdr, size_t hlen, const char *body, size_t blen,
+                      int depth, MimeCtx *ctx) {
+    if (depth > 12 || ctx->found) return;
+    MimeHeaders mh;
+    parse_mime_headers(hdr, hlen, &mh);
+
+    if (strncmp(mh.type, "multipart/", 10) == 0 && mh.boundary[0]) {
+        const char *end = body + blen;
+        const char *cur_ls = NULL, *cur_next = NULL;
+        int closing = 0;
+        if (!find_boundary_line(body, end, mh.boundary, &cur_ls, &cur_next, &closing))
+            return;  /* malformed multipart: treat as empty */
+        while (!closing && cur_next && cur_next <= end) {
+            const char *part_start = cur_next;
+            const char *next_ls = NULL, *next_next = NULL;
+            int next_close = 0;
+            if (!find_boundary_line(part_start, end, mh.boundary, &next_ls, &next_next, &next_close))
+                break;
+            const char *part_end = next_ls;
+            if (part_end > part_start && part_end[-1] == '\n') part_end--;
+            if (part_end > part_start && part_end[-1] == '\r') part_end--;
+            size_t plen = (size_t)(part_end - part_start);
+            size_t phlen = 0, pboff = 0;
+            if (find_header_split(part_start, plen, &phlen, &pboff)) {
+                mime_walk(part_start, phlen, part_start + pboff, plen - pboff, depth + 1, ctx);
+            } else {
+                mime_walk(part_start, 0, part_start, plen, depth + 1, ctx);
+            }
+            if (ctx->found) break;
+            cur_ls = next_ls;
+            cur_next = next_next;
+            closing = next_close;
+        }
+        return;
     }
 
-    if (!result) {
-        /* Single-part message: decode whole body per top-level CTE. */
-        int cte_b64 = strstr(headers, "base64") != NULL;
-        int cte_qp  = strstr(headers, "quoted-printable") != NULL;
-        int is_html = strstr(headers, "text/html") != NULL;
-        size_t blen = strlen(body);
-        if (cte_b64) result = b64_decode(body, blen);
-        else if (cte_qp) result = qp_decode(body, blen);
-        else { result = malloc(blen + 1); if (result) { memcpy(result, body, blen); result[blen] = '\0'; } }
-        if (result && is_html) {
-            char *txt = html_to_text(result);
-            free(result);
-            result = txt;
+    size_t dlen = 0;
+    unsigned char *dec = mime_decode_bytes(body, blen, mh.cte, &dlen);
+    if (!dec) return;
+    int is_plain = strcmp(mh.type, "text/plain") == 0;
+    int is_html = strcmp(mh.type, "text/html") == 0;
+    int is_image = strncmp(mh.type, "image/", 6) == 0;
+
+    int is_attachment = 0;
+    if (strcmp(mh.disp, "attachment") == 0) is_attachment = 1;
+    else if (strcmp(mh.disp, "inline") == 0) is_attachment = 0;
+    else if (mh.has_cid) is_attachment = 0;
+    else if (mh.filename[0] && !is_plain && !is_html) is_attachment = 1;
+    else if (!is_plain && !is_html && !is_image) is_attachment = 1;
+
+    if (is_attachment) {
+        int idx = ctx->att_count;
+        if (ctx->att_cap <= ctx->att_count) {
+            int nc = ctx->att_cap ? ctx->att_cap * 2 : 4;
+            MimeAttachment *na = realloc(ctx->atts, (size_t)nc * sizeof(MimeAttachment));
+            if (na) { ctx->atts = na; ctx->att_cap = nc; }
         }
+        if (ctx->att_cap > ctx->att_count && ctx->atts) {
+            MimeAttachment *a = &ctx->atts[ctx->att_count];
+            if (mh.filename[0]) {
+                snprintf(a->name, sizeof(a->name), "%s", mh.filename);
+            } else {
+                snprintf(a->name, sizeof(a->name), "attachment-%d%s", idx + 1,
+                         mime_ext_by_type(mh.type));
+            }
+            snprintf(a->mime, sizeof(a->mime), "%s",
+                     mh.type[0] ? mh.type : "application/octet-stream");
+            a->size = dlen;
+            ctx->att_count++;
+            if (ctx->extract_index == idx) {
+                ctx->extracted = dec;
+                ctx->extracted_len = dlen;
+                ctx->found = 1;
+                dec = NULL;
+            }
+        }
+        free(dec);
+        return;
     }
 
-    free(work);
+    if (is_plain) {
+        if (!ctx->plain || !ctx->plain[0]) {
+            char *s = (char *)bytes_to_cstr(dec, dlen);
+            if (s) {
+                /* Convert charset (GBK/GB2312/etc.) to UTF-8 so the emitted
+                 * JSON is valid; non-UTF-8 bytes make json.decode fail. */
+                char *utf = charset_to_utf8(s, mh.charset);
+                free(s);
+                s = utf;
+            }
+            if (s) {
+                char *txt = strip_inline_html(s);
+                free(s);
+                if (txt) {
+                    if (txt[0]) { free(ctx->plain); ctx->plain = txt; }
+                    else free(txt);
+                }
+            }
+        }
+    } else if (is_html) {
+        char *s = (char *)bytes_to_cstr(dec, dlen);
+        if (s) {
+            char *utf = charset_to_utf8(s, mh.charset);
+            free(s);
+            s = utf;
+        }
+        if (s) {
+            collect_html_images(s, &ctx->img_arr, &ctx->img_count);
+            if (!ctx->html_raw || !ctx->html_raw[0]) {
+                free(ctx->html_raw);
+                ctx->html_raw = s;
+            } else {
+                free(s);
+            }
+        }
+    }
+    free(dec);
+}
+
+static void mime_ctx_start(MimeCtx *ctx, int extract_index) {
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->extract_index = extract_index;
+    sb_init(&ctx->img_arr);
+    if (ctx->img_arr.p) sb_add(&ctx->img_arr, "[");
+}
+
+static void mime_ctx_free(MimeCtx *ctx) {
+    free(ctx->plain);
+    free(ctx->html_raw);
+    free(ctx->atts);
+    free(ctx->img_arr.p);
+    free(ctx->extracted);
+}
+
+/* Core parser: `msg` is a bare RFC822 message starting at its headers.
+ * Prefers text/plain; falls back to text/html stripped of tags. */
+static char *extract_mail_body_msg(const char *msg) {
+    if (!msg) return NULL;
+    MimeCtx ctx;
+    mime_ctx_start(&ctx, -1);
+    size_t blen = strlen(msg);
+    size_t hlen = 0, boff = 0;
+    if (!find_header_split(msg, blen, &hlen, &boff)) { mime_ctx_free(&ctx); return NULL; }
+    const char *body = msg + boff;
+    blen -= boff;
+    mime_walk(msg, hlen, body, blen, 0, &ctx);
+    char *result = NULL;
+    if (ctx.plain && ctx.plain[0]) {
+        result = ctx.plain;
+        ctx.plain = NULL;
+    } else if (ctx.html_raw && ctx.html_raw[0]) {
+        result = html_to_text(ctx.html_raw);
+    }
+    mime_ctx_free(&ctx);
+    return result ? normalize_body_text(result) : NULL;
+}
+
+/* IMAP FETCH literals wrap the RFC822 source in "* n FETCH (... {len}\n" ...
+ * "\n)\n<TAG>". Strip that framing into a malloc'd bare message. */
+static char *imap_fetch_clean(const char *fetch) {
+    if (!fetch) return NULL;
+    const char *msg = strchr(fetch, '\n');
+    if (!msg) return NULL;
+    char *clean = strdup(msg + 1);
+    if (!clean) return NULL;
+    char *close = strstr(clean, "\n)\n");
+    if (close) *close = '\0';
+    return clean;
+}
+
+static char *extract_mail_body(const char *fetch) {
+    char *clean = imap_fetch_clean(fetch);
+    if (!clean) return NULL;
+    char *result = extract_mail_body_msg(clean);
+    free(clean);
     return result;
 }
 
-/* Collect image URLs from the HTML part of a raw FETCH literal into a JSON
- * array string. QP soft line breaks and =3D are decoded first, URLs deduped,
- * and tracking pixels / tiny 1x1 images filtered out. Returns malloc'd string
- * "[]" if none. */
-static char *extract_image_urls(const char *fetch) {
-    StrBuf arr; sb_init(&arr);
-    if (!arr.p) return NULL;
-    sb_add(&arr, "[");
-    int count = 0;
-    if (fetch) {
-        const char *msg = strchr(fetch, '\n');
-        if (msg) {
-            msg++;
-            char *work = strdup(msg);
-            if (work) {
-                char *close = strstr(work, "\n)\n");
-                if (close) *close = '\0';
-                char *sep = strstr(work, "\n\n");
-                if (sep) {
-                    char *body = sep + 2;
-                    char boundary[256] = "";
-                    char *b = strstr(work, "boundary=");
-                    if (b) {
-                        b += 9;
-                        if (*b == '"') b++;
-                        size_t i = 0;
-                        while (*b && *b != '"' && *b != ';' && *b != '\r' && *b != '\n' && i < sizeof(boundary)-1)
-                            boundary[i++] = *b++;
-                        boundary[i] = '\0';
-                    }
-                    char delim[300];
-                    if (boundary[0]) snprintf(delim, sizeof(delim), "--%s", boundary);
-                    char *cursor = body;
-                    int parts = boundary[0] ? 1 : 0;
-                    while (parts) {
-                        char *start = strstr(cursor, delim);
-                        if (!start) break;
-                        start += strlen(delim);
-                        if (start[0] == '-' && start[1] == '-') break;
-                        char *bol = strchr(start, '\n');
-                        if (!bol) break;
-                        char *phead = bol + 1;
-                        char *psep = strstr(phead, "\n\n");
-                        if (!psep) break;
-                        char *pbody = psep + 2;
-                        size_t hlen = (size_t)(psep - phead);
-                        char *pheaders = malloc(hlen + 1);
-                        if (!pheaders) break;
-                        memcpy(pheaders, phead, hlen); pheaders[hlen] = '\0';
-                        char *next = strstr(pbody, delim);
-                        size_t plen = next ? (size_t)(next - pbody) : strlen(pbody);
-                        int is_html = strstr(pheaders, "text/html") != NULL ||
-                                      strstr(pheaders, "TEXT/HTML") != NULL;
-                        int cte_qp = strstr(pheaders, "quoted-printable") != NULL;
-                        int cte_b64 = strstr(pheaders, "base64") != NULL;
-                        if (is_html) {
-                            char *dec = NULL;
-                            if (cte_qp) dec = qp_decode(pbody, plen);
-                            else if (cte_b64) dec = b64_decode(pbody, plen);
-                            else { dec = malloc(plen+1); if (dec) { memcpy(dec,pbody,plen); dec[plen]='\0'; } }
-                            if (dec) {
-                                /* scan src="http..." / src='http...' / src=http... */
-                                const char *p = dec;
-                                while ((p = strstr(p, "src")) != NULL) {
-                                    const char *q = p + 3;
-                                    while (*q == ' ' || *q == '=' || *q == '"' || *q == '\'') q++;
-                                    if (strncmp(q, "http://", 7) && strncmp(q, "https://", 8)) { p = q; continue; }
-                                    const char *e = q;
-                                    while (*e && *e != '"' && *e != '\'' && *e != '>' && *e != ' ' && *e != '\r' && *e != '\n') e++;
-                                    size_t ulen = (size_t)(e - q);
-                                    if (ulen > 12 && ulen < 1024) {
-                                        char url[1050];
-                                        memcpy(url, q, ulen); url[ulen] = '\0';
-                                        /* skip obvious tracking/1x1 pixels */
-                                        int skip = 0;
-                                        if (strstr(url, "trk?") || strstr(url, "/track") || strstr(url, "pixel")) skip = 1;
-                                        if (strstr(url, "1x1") || strstr(url, "1%78")) skip = 1;
-                                        if (!skip) {
-                                            /* dedup against already-collected */
-                                            int dup = 0;
-                                            const char *existing = arr.p + 1;
-                                            for (int k = 0; k < count && existing; k++) {
-                                                if (strstr(existing, url)) { dup = 1; break; }
-                                                const char *cm = strchr(existing, ',');
-                                                existing = cm ? cm + 1 : NULL;
-                                            }
-                                            if (!dup && count < 12) {
-                                                char eu[6300];
-                                                json_escape(url, eu, sizeof(eu));
-                                                sb_add(&arr, "%s\"%s\"", count ? "," : "", eu);
-                                                count++;
-                                            }
-                                        }
-                                    }
-                                    p = e;
-                                }
-                                free(dec);
-                            }
-                        }
-                        free(pheaders);
-                        cursor = next;  /* keep boundary: next loop finds this part */
-                    }
-                }
-                free(work);
-            }
+/* POP3 RETR returns the RFC822 message directly (no IMAP framing). */
+static char *extract_raw_mail_body(const char *raw) {
+    return extract_mail_body_msg(raw);
+}
+
+/* Image URLs (JSON array string) from all HTML parts. */
+static char *extract_image_urls_msg(const char *msg) {
+    MimeCtx ctx;
+    mime_ctx_start(&ctx, -1);
+    if (msg) {
+        size_t blen = strlen(msg);
+        size_t hlen = 0, boff = 0;
+        if (find_header_split(msg, blen, &hlen, &boff)) {
+            mime_walk(msg, hlen, msg + boff, blen - boff, 0, &ctx);
         }
     }
-    sb_add(&arr, "]");
-    return arr.p;
+    if (!ctx.img_arr.p) { mime_ctx_free(&ctx); return NULL; }
+    sb_add(&ctx.img_arr, "]");
+    char *res = ctx.img_arr.p;
+    ctx.img_arr.p = NULL;
+    mime_ctx_free(&ctx);
+    return res;
+}
+
+static char *extract_image_urls(const char *fetch) {
+    char *clean = imap_fetch_clean(fetch);
+    if (!clean) return NULL;
+    char *result = extract_image_urls_msg(clean);
+    free(clean);
+    return result;
+}
+
+static char *extract_raw_image_urls(const char *raw) {
+    return extract_image_urls_msg(raw);
+}
+
+/* Attachment metadata as JSON array string (always at least "[]"). */
+static char *extract_attachments_meta_msg(const char *msg) {
+    StrBuf b;
+    sb_init(&b);
+    if (!b.p) return NULL;
+    sb_add(&b, "[");
+    if (msg) {
+        MimeCtx ctx;
+        mime_ctx_start(&ctx, -1);
+        size_t blen = strlen(msg);
+        size_t hlen = 0, boff = 0;
+        if (find_header_split(msg, blen, &hlen, &boff)) {
+            mime_walk(msg, hlen, msg + boff, blen - boff, 0, &ctx);
+        }
+        for (int i = 0; i < ctx.att_count; i++) {
+            char ename[3200], emime[512];
+            json_escape(ctx.atts[i].name, ename, sizeof(ename));
+            json_escape(ctx.atts[i].mime, emime, sizeof(emime));
+            sb_add(&b, "%s{\"index\":%d,\"name\":\"%s\",\"size\":%zu,\"mime\":\"%s\"}",
+                   i ? "," : "", i, ename, ctx.atts[i].size, emime);
+        }
+        mime_ctx_free(&ctx);
+    }
+    sb_add(&b, "]");
+    return b.p;
+}
+
+static char *extract_attachments_meta(const char *fetch) {
+    char *clean = imap_fetch_clean(fetch);
+    if (!clean) return NULL;
+    char *result = extract_attachments_meta_msg(clean);
+    free(clean);
+    return result;
+}
+
+static char *extract_raw_attachments_meta(const char *raw) {
+    return extract_attachments_meta_msg(raw);
+}
+
+/* Decode attachment `index` (DFS order) to a malloc'd binary buffer. */
+static unsigned char *extract_attachment_msg(const char *msg, int index, size_t *outlen) {
+    if (outlen) *outlen = 0;
+    if (!msg || index < 0) return NULL;
+    MimeCtx ctx;
+    mime_ctx_start(&ctx, index);
+    size_t blen = strlen(msg);
+    size_t hlen = 0, boff = 0;
+    if (!find_header_split(msg, blen, &hlen, &boff)) { mime_ctx_free(&ctx); return NULL; }
+    const char *body = msg + boff;
+    blen -= boff;
+    mime_walk(msg, hlen, body, blen, 0, &ctx);
+    unsigned char *res = ctx.extracted;
+    if (outlen) *outlen = ctx.extracted_len;
+    ctx.extracted = NULL;
+    mime_ctx_free(&ctx);
+    return res;
+}
+
+/* Decode attachment `index` from a bare RFC822 message and write it to dest.
+ * Returns 0 on success and stores the decoded byte count in *outsize. */
+static int save_attachment_msg(const char *msg, int index, const char *dest, size_t *outsize) {
+    if (outsize) *outsize = 0;
+    size_t len = 0;
+    unsigned char *buf = extract_attachment_msg(msg, index, &len);
+    if (!buf) return -1;
+    FILE *f = fopen(dest, "wb");
+    if (!f) { free(buf); return -2; }
+    size_t w = len ? fwrite(buf, 1, len, f) : 0;
+    int ok = (fclose(f) == 0) && (w == len);
+    free(buf);
+    if (!ok) return -3;
+    if (outsize) *outsize = len;
+    return 0;
 }
 
 /* Fetch a header-only list from the currently selected archive folder (\Sent
@@ -1724,7 +2812,7 @@ static void imap_folder_stats(ImapSession *s, const Config *cfg) {
             char *sl = strtok_r(sv, "\n", &svsave);
             while (sl) {
                 int e = 0;
-                if (sscanf(sl, "* %d EXISTS", &e) == 1) { count = e; break; }
+                if (parse_exists_line(sl, &e)) { count = e; break; }
                 sl = strtok_r(NULL, "\n", &svsave);
             }
             free(sr);
@@ -1740,16 +2828,56 @@ static void imap_folder_stats(ImapSession *s, const Config *cfg) {
      * so IDLE is resumed by the caller. Do not touch idle_active here. */
 }
 
-static void emit_mail_read(ImapSession *s, int uid) {
+/* Locate the server's \Sent or \Trash folder by LIST flags. Used by the
+ * read_archive command: archive lists are header-only, so opening a sent or
+ * deleted mail must re-fetch the full message from its real folder. */
+static void imap_find_archive_folder(ImapSession *s, int want_trash,
+                                     char *out, size_t cap) {
+    out[0] = '\0';
+    char *lr = imap_cmd(s, "FA", "FA LIST \"\" \"*\"\r\n");
+    if (!lr) return;
+    char *save = NULL;
+    for (char *line = strtok_r(lr, "\n", &save); line;
+         line = strtok_r(NULL, "\n", &save)) {
+        int hit = want_trash
+            ? (strstr(line, "(\\Trash") || strstr(line, " \\Trash"))
+            : (strstr(line, "(\\Sent") || strstr(line, " \\Sent"));
+        if (!hit) continue;
+        char *q = strrchr(line, '"');
+        if (!q || q <= line) continue;
+        char *q0 = q - 1;
+        while (q0 > line && *q0 != '"') q0--;
+        if (*q0 != '"') continue;
+        size_t flen = (size_t)(q - q0 - 1);
+        if (flen == 0 || flen >= cap) continue;
+        memcpy(out, q0 + 1, flen); out[flen] = '\0';
+        break;
+    }
+    free(lr);
+}
+
+/* Fetch and emit one message by uid. Returns 1 when the message actually
+ * existed, 0 when it was not found (deleted/list stale). A missing uid must
+ * NOT be emitted as a fake "（无法解析正文）" body with ok:true, otherwise a
+ * deleted mail opens as a phantom detail page. */
+static int emit_mail_read(ImapSession *s, int uid) {
     char *r = imap_cmd(s, "R1", "R1 UID FETCH %d (BODY.PEEK[])\r\n", uid);
-    if (!r) { emit("error", "message", "read fetch failed"); return; }
+    if (!r) { emit("error", "message", "read fetch failed"); return 0; }
+    /* An existing message always produces a "* <n> FETCH (...)" untagged line
+     * carrying the raw RFC822 message. A nonexistent uid replies only with
+     * "R1 OK FETCH completed" and no FETCH data line. */
+    int found = 0;
+    char *p = strstr(r, "FETCH (");
+    if (p && strchr(p, '\n')) found = 1;   /* data line has a body payload */
+    if (!found) { free(r); return 0; }
     char *text = extract_mail_body(r);
     if (text) {
         /* emit() escapes internally with dynamic sizing; pass raw text. */
         emit("mail_body", "text", text);
         free(text);
     } else {
-        emit("mail_body", "text", "（无法解析正文）");
+        /* Message exists but has no textual part (e.g. attachment-only). */
+        emit("mail_body", "text", "");
     }
     /* Emit image URLs found in the HTML part for the panel to render. */
     char *imgs = extract_image_urls(r);
@@ -1757,7 +2885,13 @@ static void emit_mail_read(ImapSession *s, int uid) {
         emit("mail_images", "images", imgs);
         free(imgs);
     }
+    char *attmeta = extract_attachments_meta(r);
+    if (attmeta) {
+        emit("mail_attachments", "attachments", attmeta);
+        free(attmeta);
+    }
     free(r);
+    return 1;
 }
 
 static void imap_delete(ImapSession *s, int uid) {
@@ -1766,6 +2900,64 @@ static void imap_delete(ImapSession *s, int uid) {
     r = imap_cmd(s, "D2", "D2 UID EXPUNGE %d\r\n", uid);
     free(r);
     emit_count("deleted", uid);
+}
+
+/* Delete one message from the real \Sent / \Trash folder. This is intentionally
+ * separate from imap_delete(): deleting an archive entry must NOT emit the
+ * INBOX "deleted" event, otherwise the service adds a fresh local-deleted
+ * record and the 已删除 list grows every time an old entry is deleted. */
+static int imap_delete_archive(ImapSession *s, int uid, int want_trash) {
+    char folder[256] = "";
+    imap_find_archive_folder(s, want_trash, folder, sizeof(folder));
+    if (!folder[0]) return 0;
+    char sel[512];
+    snprintf(sel, sizeof(sel), "DA SELECT \"%s\"\r\n", folder);
+    char *r = imap_cmd(s, "DA", "%s", sel);
+    if (!r) return 0;
+    free(r);
+    char cmd[128];
+    snprintf(cmd, sizeof(cmd), "DS UID STORE %d +FLAGS (\\Deleted)\r\n", uid);
+    r = imap_cmd(s, "DS", "%s", cmd);
+    free(r);
+    snprintf(cmd, sizeof(cmd), "DX UID EXPUNGE %d\r\n", uid);
+    r = imap_cmd(s, "DX", "%s", cmd);
+    free(r);
+    r = imap_cmd(s, "DR", "DR SELECT INBOX\r\n");
+    free(r);
+    return 1;
+}
+
+/* Delete many archive messages in ONE IMAP session switch. The service used
+ * to issue one delete_archive command per uid over a serial callback chain;
+ * under concurrent sync/IDLE a lost or reordered callback truncated the chain
+ * ("全选只删了几条"). One command that selects the folder once, expunges every
+ * uid, then returns to INBOX removes that fragility entirely. Uids already
+ * gone (BAD STORE/EXPUNGE) are simply skipped, not treated as fatal. */
+static int imap_delete_archive_batch(ImapSession *s, char uids[][1024], int n,
+                                     int want_trash) {
+    if (n <= 0) return 1;
+    char folder[256] = "";
+    imap_find_archive_folder(s, want_trash, folder, sizeof(folder));
+    if (!folder[0]) return 0;
+    char sel[512];
+    snprintf(sel, sizeof(sel), "BX SELECT \"%s\"\r\n", folder);
+    char *r = imap_cmd(s, "BX", "%s", sel);
+    if (!r) return 0;
+    free(r);
+    for (int i = 0; i < n; i++) {
+        int uid = atoi(uids[i]);
+        if (uid <= 0) continue;
+        char cmd[128];
+        snprintf(cmd, sizeof(cmd), "BY UID STORE %d +FLAGS (\\Deleted)\r\n", uid);
+        r = imap_cmd(s, "BY", "%s", cmd);
+        free(r);
+        snprintf(cmd, sizeof(cmd), "BZ UID EXPUNGE %d\r\n", uid);
+        r = imap_cmd(s, "BZ", "%s", cmd);
+        free(r);
+    }
+    r = imap_cmd(s, "BR", "BR SELECT INBOX\r\n");
+    free(r);
+    return 1;
 }
 
 static void imap_mark_read(ImapSession *s, int uid) {
@@ -1886,6 +3078,33 @@ static void pop3_uid_of(const char *uidl, int msgnum, char *out, size_t n) {
         }
         cur = eol ? eol + 1 : NULL;
     }
+}
+
+/* Resolve a stable UIDL to the server's *current* message number. POP3
+ * renumbers messages after a deletion (RFC 1939), so cached sequence numbers
+ * from an earlier LIST become stale; UIDL stays constant for the message's
+ * lifetime and is the only safe handle for read/delete. Returns -1 if absent. */
+static int pop3_find_msgnum(Pop3Session *p, const char *key) {
+    if (!key || !key[0]) return -1;
+    char *uidl = pop3_uidl(p);
+    if (!uidl) return -1;
+    int found = -1;
+    char line[512];
+    const char *cur = uidl;
+    while (cur && *cur) {
+        const char *eol = strchr(cur, '\n');
+        size_t l = eol ? (size_t)(eol - cur) : strlen(cur);
+        if (l >= sizeof(line)) l = sizeof(line) - 1;
+        memcpy(line, cur, l); line[l] = '\0';
+        int num = 0; char uid[256] = "";
+        if (sscanf(line, "%d %255s", &num, uid) == 2 && strcmp(uid, key) == 0) {
+            found = num;
+            break;
+        }
+        cur = eol ? eol + 1 : NULL;
+    }
+    free(uidl);
+    return found;
 }
 
 /* RETR one message, return raw text. */
@@ -2097,8 +3316,7 @@ static void imap_poll_no_idle(Account *a) {
         char *ln = strtok_r(cpy, "\n", &save);
         while (ln) {
             int m = 0;
-            if (sscanf(ln, "* %d EXISTS", &m) == 1 && m > s->last_count) {
-                s->last_count = m;
+            if (parse_exists_line(ln, &m) && imap_note_exists(s, m)) {
                 new_arrival = 1;
                 imap_send_newmail(s, m);
             }
@@ -2162,11 +3380,43 @@ static int send_reply(int fd, const char *msg) {
 /* Handle a control command, routing to the account named in the request.
  * IMAP commands suspend IDLE first. g_emit_account is set to the selected
  * account so emitted events carry its id/alias. */
+static char *g_req_buf = NULL;
+static size_t g_req_cap = 0;
+
+/* Read one whole request from the socket until the peer half-closes. The
+ * command client sends the full JSON then shutdown(SHUT_WR), so large
+ * bodies (and attachment path arrays) are never truncated by a fixed buffer. */
+static char *recv_request(int cfd) {
+    if (!g_req_buf) {
+        g_req_cap = 262144;
+        g_req_buf = malloc(g_req_cap);
+    }
+    if (!g_req_buf) return NULL;
+    size_t len = 0;
+    for (;;) {
+        if (len + 4096 + 1 > g_req_cap) {
+            if (g_req_cap >= 4 * 1024 * 1024) break;
+            size_t nc = g_req_cap * 2;
+            char *nb = realloc(g_req_buf, nc);
+            if (!nb) break;
+            g_req_buf = nb;
+            g_req_cap = nc;
+        }
+        ssize_t n = recv(cfd, g_req_buf + len, g_req_cap - len - 1, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        len += (size_t)n;
+    }
+    g_req_buf[len] = '\0';
+    return g_req_buf;
+}
+
 static void handle_command(int cfd, Account *accounts, int count) {
-    char buf[16384];
-    ssize_t n = recv(cfd, buf, sizeof(buf)-1, 0);
-    if (n <= 0) { close(cfd); return; }
-    buf[n] = '\0';
+    char *buf = recv_request(cfd);
+    if (!buf) { close(cfd); return; }
     char action[64] = "";
     json_get_str(buf, "action", action, sizeof(action));
 
@@ -2221,11 +3471,15 @@ static void handle_command(int cfd, Account *accounts, int count) {
         close(cfd); return;
     }
     if (strcmp(action, "reply") == 0) {
-        char to[256]="", subject[512]="", body[8192]="";
+        char to[256] = "", subject[512] = "";
         json_get_str(buf, "to", to, sizeof(to));
         json_get_str(buf, "subject", subject, sizeof(subject));
-        json_get_str(buf, "body", body, sizeof(body));
-        int rc = smtp_send(cfg, to, subject, body);
+        char *body = json_get_str_alloc(buf, "body", NULL);
+        char att_paths[SMTP_MAX_ATTACH][1024];
+        memset(att_paths, 0, sizeof(att_paths));
+        int nattach = json_get_str_array(buf, "attachments", att_paths, SMTP_MAX_ATTACH);
+        int rc = smtp_send(cfg, to, subject, body ? body : "", att_paths, nattach);
+        free(body);
         send_reply(cfd, rc == 0 ? "{\"ok\":true}\n"
                                 : "{\"ok\":false,\"error\":\"smtp failed\"}\n");
         close(cfd);
@@ -2233,6 +3487,8 @@ static void handle_command(int cfd, Account *accounts, int count) {
     }
 
     int uid = json_get_int(buf, "uid", 0);
+    char req_key[512] = "";
+    json_get_str(buf, "key", req_key, sizeof(req_key));
 
     /* ---- POP3 mode: each command uses a short-lived session ---- */
     if (strcmp(cfg->protocol, "pop3") == 0) {
@@ -2243,14 +3499,89 @@ static void handle_command(int cfd, Account *accounts, int count) {
         }
         if (strcmp(action, "list") == 0) {
             pop3_emit_list(&p, cfg);
-        } else if (strcmp(action, "read") == 0 && uid > 0) {
-            char *raw = pop3_retr(&p, uid);
-            if (raw) { char esc[32768]; json_escape(raw, esc, sizeof(esc));
-                       emit("mail_body", "text", esc); free(raw); }
-        } else if (strcmp(action, "delete") == 0 && uid > 0) {
-            char cmd[64]; snprintf(cmd, sizeof(cmd), "DELE %d\r\n", uid);
-            pop3_cmd(&p, cmd, 10000);
-            emit_count("deleted", uid);
+        } else if (strcmp(action, "read") == 0 && (uid > 0 || req_key[0])) {
+            /* Prefer the stable UIDL: uid is a sequence number that shifts
+             * after deletions or when another client removes mail. */
+            int target = req_key[0] ? pop3_find_msgnum(&p, req_key) : uid;
+            if (target <= 0) {
+                send_reply(cfd, "{\"ok\":false,\"error\":\"message not found\"}\n");
+                pop3_quit(&p); close(cfd); return;
+            }
+            char *raw = pop3_retr(&p, target);
+            if (!raw) {
+                send_reply(cfd, "{\"ok\":false,\"error\":\"retrieve failed\"}\n");
+                pop3_quit(&p); close(cfd); return;
+            }
+            /* raw is a bare RFC822 message: parse MIME/HTML like IMAP and
+             * pass the decoded text to emit() unescaped (emit escapes once). */
+            char *text = extract_raw_mail_body(raw);
+            if (text) {
+                emit("mail_body", "text", text);
+                free(text);
+            } else {
+                emit("mail_body", "text", "（无法解析正文）");
+            }
+            char *imgs = extract_raw_image_urls(raw);
+            if (imgs) {
+                emit("mail_images", "images", imgs);
+                free(imgs);
+            }
+            char *attmeta = extract_raw_attachments_meta(raw);
+            if (attmeta) {
+                emit("mail_attachments", "attachments", attmeta);
+                free(attmeta);
+            }
+            free(raw);
+        } else if (strcmp(action, "attachment") == 0 && (uid > 0 || req_key[0])) {
+            int index = json_get_int(buf, "index", -1);
+            char dest[1024] = "";
+            json_get_str(buf, "dest", dest, sizeof(dest));
+            int target = req_key[0] ? pop3_find_msgnum(&p, req_key) : uid;
+            if (target <= 0 || index < 0 || !dest[0]) {
+                send_reply(cfd, "{\"ok\":false,\"error\":\"invalid request\"}\n");
+                pop3_quit(&p); close(cfd); return;
+            }
+            char *raw = pop3_retr(&p, target);
+            if (!raw) {
+                send_reply(cfd, "{\"ok\":false,\"error\":\"retrieve failed\"}\n");
+                pop3_quit(&p); close(cfd); return;
+            }
+            size_t sz = 0;
+            int srv = save_attachment_msg(raw, index, dest, &sz);
+            free(raw);
+            pop3_quit(&p);
+            if (srv != 0) {
+                send_reply(cfd, "{\"ok\":false,\"error\":\"attachment failed\"}\n");
+                close(cfd); return;
+            }
+            char resp[128];
+            snprintf(resp, sizeof(resp), "{\"ok\":true,\"size\":%zu}\n", sz);
+            send_reply(cfd, resp);
+            close(cfd);
+            return;
+        } else if (strcmp(action, "delete") == 0 && (uid > 0 || req_key[0])) {
+            int target = req_key[0] ? pop3_find_msgnum(&p, req_key) : uid;
+            if (target <= 0) {
+                send_reply(cfd, "{\"ok\":false,\"error\":\"message not found\"}\n");
+                pop3_quit(&p); close(cfd); return;
+            }
+            char cmd[64];
+            snprintf(cmd, sizeof(cmd), "DELE %d\r\n", target);
+            if (pop3_cmd(&p, cmd, 10000) != 0) {
+                send_reply(cfd, "{\"ok\":false,\"error\":\"delete failed\"}\n");
+                pop3_quit(&p); close(cfd); return;
+            }
+            int local_uid = uid > 0 ? uid : target;
+            pop3_quit(&p);   /* QUIT commits the DELE (RFC 1939) */
+            emit_count("deleted", local_uid);
+            send_reply(cfd, "{\"ok\":true}\n");
+            close(cfd);
+            return;
+        } else if (strcmp(action, "mark_read") == 0 && (uid > 0 || req_key[0])) {
+            /* POP3 (RFC 1939) has no server-side read flag; the service keeps
+             * the read state locally. Emit the event so IMAP/POP3 UI flows
+             * stay identical and the command no longer reports unknown action. */
+            emit_count("marked_read", uid);
         } else if (strcmp(action, "sync") == 0) {
             /* Opening the panel sends sync: refresh the list so the newest
              * mail shows up, not just a status ping. */
@@ -2281,14 +3612,103 @@ static void handle_command(int cfd, Account *accounts, int count) {
         emit_mail_list(s, cfg);
         send_reply(cfd, "{\"ok\":true}\n");
     } else if (strcmp(action, "read") == 0 && uid > 0) {
-        emit_mail_read(s, uid);
-        send_reply(cfd, "{\"ok\":true}\n");
+        if (emit_mail_read(s, uid))
+            send_reply(cfd, "{\"ok\":true}\n");
+        else
+            send_reply(cfd, "{\"ok\":false,\"error\":\"message not found\"}\n");
+    } else if (strcmp(action, "read_archive") == 0 && uid > 0) {
+        /* Archive lists are header-only. Select the real Sent/Trash folder,
+         * fetch the full message, then return to INBOX so IDLE keeps working. */
+        char folder_arg[256] = "", archive_arg[32] = "", folder[256] = "";
+        json_get_str(buf, "folder", folder_arg, sizeof(folder_arg));
+        json_get_str(buf, "archive", archive_arg, sizeof(archive_arg));
+        if (folder_arg[0] && strcmp(folder_arg, "sent_list") != 0 &&
+            strcmp(folder_arg, "deleted_list") != 0) {
+            snprintf(folder, sizeof(folder), "%s", folder_arg);
+        } else {
+            int want_trash = strcmp(folder_arg, "deleted_list") == 0 ||
+                             strcmp(archive_arg, "deleted") == 0 ||
+                             strcmp(archive_arg, "trash") == 0;
+            imap_find_archive_folder(s, want_trash, folder, sizeof(folder));
+        }
+        if (!folder[0]) {
+            send_reply(cfd, "{\"ok\":false,\"error\":\"archive folder not found\"}\n");
+        } else {
+            char sel[512];
+            snprintf(sel, sizeof(sel), "RX SELECT \"%s\"\r\n", folder);
+            char *sr = imap_cmd(s, "RX", "%s", sel);
+            free(sr);
+            int ok = emit_mail_read(s, uid);
+            char *ir = imap_cmd(s, "RI", "RI SELECT INBOX\r\n");
+            free(ir);
+            if (ok) send_reply(cfd, "{\"ok\":true}\n");
+            else send_reply(cfd, "{\"ok\":false,\"error\":\"message not found\"}\n");
+        }
     } else if (strcmp(action, "delete") == 0 && uid > 0) {
         imap_delete(s, uid);
         send_reply(cfd, "{\"ok\":true}\n");
+    } else if (strcmp(action, "delete_archive") == 0 && uid > 0) {
+        /* Archive entries live in \Sent / \Trash, not INBOX. Deleting them
+         * with the normal "delete" command would hit an unrelated INBOX uid
+         * and emit a fake new deleted entry. */
+        char folder_arg[256] = "", archive_arg[32] = "";
+        json_get_str(buf, "folder", folder_arg, sizeof(folder_arg));
+        json_get_str(buf, "archive", archive_arg, sizeof(archive_arg));
+        int want_trash = strcmp(folder_arg, "deleted_list") == 0 ||
+                         strcmp(archive_arg, "deleted") == 0 ||
+                         strcmp(archive_arg, "trash") == 0;
+        if (imap_delete_archive(s, uid, want_trash))
+            send_reply(cfd, "{\"ok\":true}\n");
+        else
+            send_reply(cfd, "{\"ok\":false,\"error\":\"archive delete failed\"}\n");
+    } else if (strcmp(action, "delete_archive_batch") == 0) {
+        /* Batch-delete archive entries in one session switch. Robust against
+         * the serial callback-chain truncation that made "全选" delete only a
+         * few rows. */
+        char folder_arg[256] = "", archive_arg[32] = "";
+        json_get_str(buf, "folder", folder_arg, sizeof(folder_arg));
+        json_get_str(buf, "archive", archive_arg, sizeof(archive_arg));
+        int want_trash = strcmp(folder_arg, "deleted_list") == 0 ||
+                         strcmp(archive_arg, "deleted") == 0 ||
+                         strcmp(archive_arg, "trash") == 0;
+        char uids[256][1024];
+        memset(uids, 0, sizeof(uids));
+        int n = json_get_str_array(buf, "uids", uids, 256);
+        if (imap_delete_archive_batch(s, uids, n, want_trash)) {
+            char reply[64];
+            snprintf(reply, sizeof(reply), "{\"ok\":true,\"count\":%d}\n", n);
+            send_reply(cfd, reply);
+        } else {
+            send_reply(cfd, "{\"ok\":false,\"error\":\"archive batch delete failed\"}\n");
+        }
     } else if (strcmp(action, "mark_read") == 0 && uid > 0) {
         imap_mark_read(s, uid);
         send_reply(cfd, "{\"ok\":true}\n");
+    } else if (strcmp(action, "attachment") == 0 && uid > 0) {
+        int index = json_get_int(buf, "index", -1);
+        char dest[1024] = "";
+        json_get_str(buf, "dest", dest, sizeof(dest));
+        if (index < 0 || !dest[0]) {
+            send_reply(cfd, "{\"ok\":false,\"error\":\"invalid request\"}\n");
+        } else {
+            char *fr = imap_cmd(s, "R2", "R2 UID FETCH %d (BODY.PEEK[])\r\n", uid);
+            if (!fr) {
+                send_reply(cfd, "{\"ok\":false,\"error\":\"fetch failed\"}\n");
+            } else {
+                char *raw_msg = imap_fetch_clean(fr);
+                free(fr);
+                size_t sz = 0;
+                int srv = raw_msg ? save_attachment_msg(raw_msg, index, dest, &sz) : -1;
+                free(raw_msg);
+                if (srv != 0) {
+                    send_reply(cfd, "{\"ok\":false,\"error\":\"attachment failed\"}\n");
+                } else {
+                    char resp[128];
+                    snprintf(resp, sizeof(resp), "{\"ok\":true,\"size\":%zu}\n", sz);
+                    send_reply(cfd, resp);
+                }
+            }
+        }
     } else if (strcmp(action, "sync") == 0) {
         imap_sync(s);
         /* Panel open triggers sync: also re-emit the list so the newest mail
@@ -2401,33 +3821,63 @@ static int load_accounts(const char *path, Account *out, int max) {
 /* One-shot command mode: connect to the running daemon's socket, send the
  * JSON request from a file, print the single-line response to stdout. */
 static int run_command_mode(const char *socket_path, const char *request_file) {
-    FILE *f = fopen(request_file, "r");
+    FILE *f = fopen(request_file, "rb");
     if (!f) { printf("{\"ok\":false,\"error\":\"no request file\"}\n"); return 1; }
-    char req[16384];
-    size_t n = fread(req, 1, sizeof(req)-1, f);
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); printf("{\"ok\":false,\"error\":\"request seek\"}\n"); return 1; }
+    long fsz = ftell(f);
+    if (fsz < 0 || fsz > 4 * 1024 * 1024) { fclose(f); printf("{\"ok\":false,\"error\":\"request too large\"}\n"); return 1; }
+    rewind(f);
+    char *req = malloc((size_t)fsz + 1);
+    if (!req) { fclose(f); printf("{\"ok\":false,\"error\":\"oom\"}\n"); return 1; }
+    size_t n = fread(req, 1, (size_t)fsz, f);
     fclose(f);
     req[n] = '\0';
 
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) { printf("{\"ok\":false,\"error\":\"socket create\"}\n"); return 1; }
+    if (fd < 0) { free(req); printf("{\"ok\":false,\"error\":\"socket create\"}\n"); return 1; }
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
     strncpy(addr.sun_path, socket_path, sizeof(addr.sun_path)-1);
     if (connect(fd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
+        free(req);
         printf("{\"ok\":false,\"error\":\"daemon offline\"}\n");
         close(fd); return 1;
     }
-    if (send(fd, req, n, MSG_NOSIGNAL) != (ssize_t)n) {
+    size_t off = 0;
+    int send_err = 0;
+    while (off < n) {
+        ssize_t s = send(fd, req + off, n - off, MSG_NOSIGNAL);
+        if (s <= 0) { send_err = 1; break; }
+        off += (size_t)s;
+    }
+    free(req);
+    if (send_err) {
         printf("{\"ok\":false,\"error\":\"send failed\"}\n");
         close(fd); return 1;
     }
-    char resp[8192];
-    ssize_t r = recv(fd, resp, sizeof(resp)-1, 0);
+    shutdown(fd, SHUT_WR);
+    StrBuf resp; sb_init(&resp);
+    if (!resp.p) { close(fd); printf("{\"ok\":false,\"error\":\"oom\"}\n"); return 1; }
+    for (;;) {
+        if (resp.len + 4096 > resp.cap) {
+            size_t nc = resp.cap * 2;
+            char *nb = realloc(resp.p, nc);
+            if (!nb) break;
+            resp.p = nb; resp.cap = nc;
+        }
+        ssize_t r = recv(fd, resp.p + resp.len, resp.cap - resp.len - 1, 0);
+        if (r <= 0) break;
+        resp.len += (size_t)r;
+        resp.p[resp.len] = '\0';
+        if (resp.len + 4096 > resp.cap) continue;
+        /* Response is one short JSON line ending in '\n'. */
+        if (memchr(resp.p, '\n', resp.len) != NULL) break;
+    }
     close(fd);
-    if (r <= 0) { printf("{\"ok\":false,\"error\":\"no response\"}\n"); return 1; }
-    resp[r] = '\0';
-    printf("%s", resp);
+    if (resp.len == 0) { free(resp.p); printf("{\"ok\":false,\"error\":\"no response\"}\n"); return 1; }
+    printf("%s", resp.p);
+    free(resp.p);
     return 0;
 }
 

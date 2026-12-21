@@ -14,6 +14,12 @@ local dataDir
 local configPath
 local socketPath
 local daemonPath
+
+-- 图片/附件下载目录：固定放 /tmp，临时文件随系统重启清理，不占插件数据目录。
+local DOWNLOAD_ROOT = "/tmp/emailbird-downloads"
+local function downloadImageDir() return DOWNLOAD_ROOT .. "/images" end
+local function downloadAttachDir() return DOWNLOAD_ROOT .. "/attachments" end
+
 local daemonStarted = false
 local daemonReady = false
 local daemonGeneration = 0
@@ -254,6 +260,8 @@ local function configSignature(cfgs)
         parts[#parts + 1] = table.concat({
             cfg.id, cfg.email, cfg.password, cfg.imap_host, tostring(cfg.imap_port),
             cfg.smtp_host, tostring(cfg.smtp_port), cfg.protocol,
+            cfg.pop3_host or "", tostring(cfg.pop3_port or 0),
+            tostring(cfg.pop3_interval or 0),
             tostring(cfg.days), tostring(cfg.max_mails),
             cfg.insecure_tls and "1" or "0",
         }, "|")
@@ -305,6 +313,8 @@ local function publishAccounts()
             imap_port    = tonumber(a.imap_port) or 993,
             smtp_host    = tostring(a.smtp_host or ""),
             smtp_port    = tonumber(a.smtp_port) or 465,
+            pop3_host    = tostring(a.pop3_host or ""),
+            pop3_port    = tonumber(a.pop3_port) or 995,
             smtp_user    = tostring(a.smtp_user or ""),
             days         = tonumber(a.days) or 7,
             insecure_tls = (a.insecure_tls == true or tonumber(a.insecure_tls) == 1) and 1 or 0,
@@ -332,9 +342,185 @@ end
 local function recomputeArchiveCounts()
     local sent, deleted = 0, 0
     for _, n in pairs(view.sentCountByAccount or {}) do sent = sent + (tonumber(n) or 0) end
-    for _, n in pairs(view.deletedCountByAccount or {}) do deleted = deleted + (tonumber(n) or 0) end
+    -- 服务器 \Trash 基线 + 本地永久删除增量（IMAP EXPUNGE 不进 Trash，
+    -- 两者必须相加，否则 sync 会把刚删的邮件冲掉）。
+    for _, n in pairs(view.serverDeletedCountByAccount or {}) do deleted = deleted + (tonumber(n) or 0) end
+    for _, n in pairs(view.localDeletedCountByAccount or {}) do deleted = deleted + (tonumber(n) or 0) end
     view.sentCount = sent
     view.deletedCount = deleted
+    view.deletedCountByAccount = view.deletedCountByAccount or {}
+    for aid in pairs(view.deletedCountByAccount) do view.deletedCountByAccount[aid] = nil end
+    for aid, n in pairs(view.serverDeletedCountByAccount or {}) do
+        view.deletedCountByAccount[aid] = (tonumber(n) or 0)
+    end
+    for aid, n in pairs(view.localDeletedCountByAccount or {}) do
+        view.deletedCountByAccount[aid] = (tonumber(view.deletedCountByAccount[aid]) or 0) + (tonumber(n) or 0)
+    end
+end
+
+-- ---------------- POP3 本地状态持久化 ----------------
+-- POP3（RFC 1939）没有服务器端已读标志、\Sent / \Trash 文件夹和未读检索：
+-- 未读由本地 readKeys 推导，已发送 / 已删除只在本地归档。持久化到数据目录，
+-- 避免服务重载或重启后已读、已发送、已删除记录全部丢失。
+local function isPop3Account(aid)
+    aid = tostring(aid or "")
+    if aid == "" then return false end
+    for _, a in ipairs(view.accountsConfig or {}) do
+        if tostring(a.id or "") == aid then
+            return tostring(a.protocol or "imap") == "pop3"
+        end
+    end
+    for _, a in ipairs(readAccountsRaw()) do
+        if tostring(a.id or "") == aid then
+            return tostring(a.protocol or "imap") == "pop3"
+        end
+    end
+    return false
+end
+
+-- 列表条目的稳定标识：POP3 用 UIDL(key)，删除后序号重排也不变；
+-- IMAP 列表没有 key 字段，沿用 uid。
+local function mailKeyToken(m)
+    if type(m) == "table" then
+        if type(m.key) == "string" and m.key ~= "" then return m.key end
+        return tostring(m.uid or "")
+    end
+    return tostring(m or "")
+end
+
+local function stateFilePath()
+    if not dataDir then return nil end
+    return dataDir .. "/local-state.json"
+end
+
+local function saveLocalState()
+    local path = stateFilePath()
+    if not path then return end
+    local sent, deleted = {}, {}
+    local sentCounts, deletedCounts = {}, {}
+    for _, m in ipairs(view.sentMails or {}) do
+        if type(m) == "table" and isPop3Account(m.account) then sent[#sent + 1] = m end
+    end
+    for _, m in ipairs(view.deletedMails or {}) do
+        if type(m) == "table" and isPop3Account(m.account) then deleted[#deleted + 1] = m end
+    end
+    for aid, n in pairs(view.sentCountByAccount or {}) do
+        if isPop3Account(aid) then sentCounts[tostring(aid)] = tonumber(n) or 0 end
+    end
+    for aid, n in pairs(view.deletedCountByAccount or {}) do
+        if isPop3Account(aid) then deletedCounts[tostring(aid)] = tonumber(n) or 0 end
+    end
+    -- POP3 的已删除是纯本地归档，真源在 localDeletedCountByAccount；
+    -- 会话内两字段值一致，此处显式从真源写盘避免派生字段漏同步。
+    for aid, n in pairs(view.localDeletedCountByAccount or {}) do
+        if isPop3Account(aid) then deletedCounts[tostring(aid)] = tonumber(n) or 0 end
+    end
+    local payload = {
+        readKeys = view.readKeys or {},
+        sentMails = sent,
+        deletedMails = deleted,
+        sentCountByAccount = sentCounts,
+        deletedCountByAccount = deletedCounts,
+    }
+    local encoded = noctalia.json.encode(payload)
+    if encoded then noctalia.writeFile(path, encoded) end
+end
+
+local function restoreLocalState()
+    local path = stateFilePath()
+    if not path then return end
+    local raw = noctalia.readFile and noctalia.readFile(path) or ""
+    if raw == nil or raw == "" then return end
+    local data = noctalia.json.decode(raw)
+    if type(data) ~= "table" then return end
+    local valid = {}
+    for _, a in ipairs(readAccountsRaw()) do
+        valid[tostring(a.id or "")] = a
+    end
+    if type(data.readKeys) == "table" then
+        view.readKeys = view.readKeys or {}
+        for k, v in pairs(data.readKeys) do
+            local aid = tostring(k):match("^(.*):[^:]+$")
+            if v == true and aid ~= nil and valid[aid] then
+                view.readKeys[k] = true
+            end
+        end
+    end
+    local function restoreList(src, field)
+        if type(src) ~= "table" then return end
+        view[field] = view[field] or {}
+        for _, m in ipairs(src) do
+            if type(m) == "table" then
+                local a = valid[tostring(m.account or "")]
+                if a and tostring(a.protocol or "imap") == "pop3" then
+                    view[field][#view[field] + 1] = m
+                end
+            end
+        end
+    end
+    restoreList(data.sentMails, "sentMails")
+    restoreList(data.deletedMails, "deletedMails")
+    local function restoreCounts(src, field)
+        if type(src) ~= "table" then return end
+        view[field] = view[field] or {}
+        for aid, n in pairs(src) do
+            local a = valid[tostring(aid)]
+            if a and tostring(a.protocol or "imap") == "pop3" then
+                view[field][tostring(aid)] = tonumber(n) or 0
+            end
+        end
+    end
+    restoreCounts(data.sentCountByAccount, "sentCountByAccount")
+    restoreCounts(data.deletedCountByAccount, "deletedCountByAccount")
+    -- 新格式把本地删除真源放在 localDeletedCountByAccount；恢复后统一由
+    -- recomputeArchiveCounts 重建 deletedCountByAccount 派生值。
+    restoreCounts(data.localDeletedCountByAccount, "localDeletedCountByAccount")
+    recomputeArchiveCounts()
+end
+
+-- 从归档列表移除条目，并扣减真正的计数来源。deleted 的显示值是
+-- serverDeletedCountByAccount + localDeletedCountByAccount 派生出来的，
+-- 只改 deletedCountByAccount 会被 recomputeArchiveCounts 覆盖，导致
+-- “已删除”越删越多或删了不减。
+local function removeArchiveEntries(field, uid, account)
+    if type(view[field]) ~= "table" then return 0 end
+    local kept, removed = {}, 0
+    local sentDelta, localDelta, serverDelta = {}, {}, {}
+    for _, m in ipairs(view[field]) do
+        local match = tonumber(m.uid) == tonumber(uid)
+            and (not account or account == "" or m.account == account)
+        if match then
+            removed = removed + 1
+            local aid = tostring(m.account or "account0")
+            if field == "sentMails" then
+                sentDelta[aid] = (sentDelta[aid] or 0) + 1
+            elseif m.localDeleted then
+                localDelta[aid] = (localDelta[aid] or 0) + 1
+            else
+                serverDelta[aid] = (serverDelta[aid] or 0) + 1
+            end
+        else
+            kept[#kept + 1] = m
+        end
+    end
+    if removed == 0 then return 0 end
+    view[field] = kept
+    local function subtract(map, delta)
+        map = map or {}
+        for aid, n in pairs(delta) do
+            map[aid] = math.max(0, (tonumber(map[aid]) or 0) - n)
+        end
+        return map
+    end
+    if field == "sentMails" then
+        view.sentCountByAccount = subtract(view.sentCountByAccount, sentDelta)
+    else
+        view.localDeletedCountByAccount = subtract(view.localDeletedCountByAccount, localDelta)
+        view.serverDeletedCountByAccount = subtract(view.serverDeletedCountByAccount, serverDelta)
+    end
+    recomputeArchiveCounts()
+    saveLocalState()
+    return removed
 end
 
 -- 账号真源（accounts.json + 设置槽位）变化后同步运行时缓存：
@@ -363,12 +549,15 @@ local function pruneAccountState()
     pruneMap(view.accountUnread)
     pruneMap(view.sentCountByAccount)
     pruneMap(view.deletedCountByAccount)
+    pruneMap(view.serverDeletedCountByAccount)
+    pruneMap(view.localDeletedCountByAccount)
 
     if type(view.readKeys) == "table" then
-        -- key 形如 "<account>:<uid>"，uid 为数字；账号 id 本身可能含冒号。
+        -- key 形如 "<account>:<token>"（IMAP token 为数字 uid，POP3 为 UIDL）；
+        -- 账号 id 本身可能含冒号。
         local remove = {}
         for k in pairs(view.readKeys) do
-            local aid = tostring(k):match("^(.*):%d+$")
+            local aid = tostring(k):match("^(.*):[^:]+$")
             if aid ~= nil and not valid[aid] then remove[#remove + 1] = k end
         end
         for _, k in ipairs(remove) do view.readKeys[k] = nil end
@@ -398,7 +587,7 @@ local function pruneAccountState()
         view.body = ""
         view.bodyAccount = nil
         view.images = {}
-        if view.view == "detail" or view.view == "reply" then view.view = "list" end
+        if view.view == "detail" or view.view == "reply" or view.view == "compose" then view.view = "list" end
     end
 
     local editId = tostring(view.accountEditId or "")
@@ -409,6 +598,7 @@ local function pruneAccountState()
 
     recomputeUnread()
     recomputeArchiveCounts()
+    saveLocalState()
 end
 
 -- 新账号内部 ID：取邮箱本地部分的小写 ASCII 标识，冲突自动追加序号。
@@ -540,7 +730,10 @@ local function ensureDirs()
     local pluginDir = noctalia.pluginDir and noctalia.pluginDir() or ""
     daemonPath = pluginDir .. "/daemon/maild"
     noctalia.mkdirAll(dataDir)
-    noctalia.mkdirAll(dataDir .. "/images")
+    -- 邮件图片与附件下载到 /tmp 下的专用目录，不落在插件数据目录：
+    -- 临时文件随系统清理，避免长期堆积占空间。
+    noctalia.mkdirAll(downloadImageDir())
+    noctalia.mkdirAll(downloadAttachDir())
 end
 
 -- ---------------- 正文图片下载 ----------------
@@ -561,7 +754,7 @@ local function loadMailImages(account, imagesJson)
         if type(url) == "string" and n < 8 then
             n = n + 1
             local fname = simpleHash(url) .. ".img"
-            local dest = dataDir .. "/images/" .. fname
+            local dest = downloadImageDir() .. "/" .. fname
             imageSeq = imageSeq + 1
             local seq = imageSeq
             if noctalia.fileExists and noctalia.fileExists(dest) then
@@ -578,6 +771,120 @@ local function loadMailImages(account, imagesJson)
         end
     end
     publish()
+end
+
+-- ---------------- 附件保存 / 打开 ----------------
+-- 与 daemon/maild.c 的 SMTP 上限保持一致（SMTP_MAX_ATTACH / 10MB / 20MB）。
+local ATTACH_MAX_COUNT = 10
+local ATTACH_MAX_SIZE = 10 * 1024 * 1024
+local ATTACH_MAX_TOTAL = 20 * 1024 * 1024
+
+local function attachmentDirFor(account, uid)
+    local acct = common.safeFilename(tostring(account or "account"), 32)
+    return downloadAttachDir() .. "/" .. acct .. "_" .. tostring(tonumber(uid) or 0)
+end
+
+-- 计算附件保存路径：同一封邮件内重名附件用 index 前缀区分，避免互相覆盖。
+local function attachmentDestFor(list, pos)
+    local att = list[pos]
+    if not att then return nil end
+    local safe = common.safeFilename(att.name or ("attachment_" .. tostring(att.index or pos)))
+    local dup = false
+    for j = 1, pos - 1 do
+        local other = list[j]
+        local osafe = common.safeFilename(other.name or ("attachment_" .. tostring(other.index or j)))
+        if osafe == safe then dup = true; break end
+    end
+    if dup then safe = tostring(tonumber(att.index) or (pos - 1)) .. "_" .. safe end
+    return attachmentDirFor(att.account, att.uid) .. "/" .. safe
+end
+
+-- 解析 daemon 的 mail_attachments 事件，并标记磁盘上已保存过的附件（免重复拉取）。
+local function decodeAttachments(account, uid, json)
+    local list = {}
+    local raw = noctalia.json.decode(json or "[]")
+    if type(raw) == "table" then
+        for i, a in ipairs(raw) do
+            if type(a) == "table" then
+                list[#list + 1] = {
+                    index = tonumber(a.index) or (i - 1),
+                    name = tostring(a.name or ("附件" .. tostring(i))),
+                    size = tonumber(a.size) or 0,
+                    mime = tostring(a.mime or ""),
+                    account = account,
+                    uid = uid,
+                }
+            end
+        end
+    end
+    for pos = 1, #list do
+        local dest = attachmentDestFor(list, pos)
+        if dest and noctalia.fileExists and noctalia.fileExists(dest) then
+            list[pos].savedPath = dest
+        end
+    end
+    return list
+end
+
+local function findMailKey(uid, account)
+    local uidNum = tonumber(uid) or 0
+    for _, m in ipairs(view.mails or {}) do
+        if tonumber(m.uid) == uidNum and (not account or m.account == account) then
+            if type(m.key) == "string" and m.key ~= "" then return m.key end
+            break
+        end
+    end
+    return ""
+end
+
+-- 发信附件校验：返回去重后的路径数组；失败返回 nil + 原因。
+local function collectSendAttachments(input)
+    if input == nil then return {} end
+    if type(input) ~= "table" then return nil, "附件列表无效" end
+    local paths = {}
+    local seen = {}
+    local total = 0
+    for _, item in ipairs(input) do
+        local p = type(item) == "string" and item or (type(item) == "table" and tostring(item.path or "") or "")
+        if p ~= "" and not seen[p] then
+            seen[p] = true
+            if #paths >= ATTACH_MAX_COUNT then
+                return nil, "附件最多 " .. ATTACH_MAX_COUNT .. " 个"
+            end
+            local fname = common.safeFilename(p:match("([^/]+)$") or p, 32)
+            local info = noctalia.fileInfo and noctalia.fileInfo(p) or nil
+            if type(info) ~= "table" then
+                if noctalia.fileExists and noctalia.fileExists(p) then
+                    info = { size = 0 }
+                else
+                    return nil, "附件不存在：" .. fname
+                end
+            end
+            if info.isDir == true then
+                return nil, "不能发送文件夹：" .. fname
+            end
+            local sz = tonumber(info.size) or 0
+            if sz > ATTACH_MAX_SIZE then
+                return nil, "单个附件不能超过 10MB：" .. fname
+            end
+            total = total + sz
+            if total > ATTACH_MAX_TOTAL then
+                return nil, "附件总大小不能超过 20MB"
+            end
+            paths[#paths + 1] = p
+        end
+    end
+    return paths
+end
+
+local function openLocalPath(path)
+    if noctalia.openPath then noctalia.openPath(path); return true end
+    return false
+end
+
+local function revealLocalPath(path)
+    if noctalia.revealPath then noctalia.revealPath(path); return true end
+    return openLocalPath(path)
 end
 
 local function checkDaemonBin()
@@ -729,7 +1036,7 @@ function onDaemonLine(line, generation)
     -- 已删除账号的迟到事件（旧 daemon 尾包/竞态）不得把缓存/角标写回来。
     local acctEvents = { baseline = true, new_mail = true, unread_count = true,
         mail_list = true, sent_list = true, deleted_list = true, mail_body = true,
-        mail_images = true, sent_count = true, deleted_count = true,
+        mail_images = true, mail_attachments = true, sent_count = true, deleted_count = true,
         deleted = true, marked_read = true }
     if acctEvents[t] and event.account ~= nil and not isKnownAccount(event.account) then
         if t == "mail_list" then view.busy = false; publish() end
@@ -785,17 +1092,22 @@ function onDaemonLine(line, generation)
         if event.items then
             local items = noctalia.json.decode(event.items)
             if type(items) == "table" then
-                -- 未读态以服务器 FLAGS 为准：daemon 的 mail_list 已带权威 unread
-                -- 字段（SEARCH UNSEEN 同源）。仅当服务器字段缺失时退回本地 readKeys。
+                -- 未读态：IMAP 条目自带服务器 FLAGS 的 unread 字段；
+                -- POP3 无服务器已读状态（条目无 unread），按本地 readKeys 推导。
                 view.readKeys = view.readKeys or {}
+                local serverDriven = false
+                local unreadCount = 0
                 for _, m in ipairs(items) do
-                    local k = tostring(m.account or event.account or "") .. ":" .. tostring(m.uid)
+                    if type(m.unread) == "boolean" then serverDriven = true end
+                    local aid = tostring(m.account or event.account or "")
+                    local k = aid .. ":" .. mailKeyToken(m)
                     if type(m.unread) ~= "boolean" then
                         m.unread = not view.readKeys[k]
                     else
                         -- 本地已打开过的邮件即使服务器尚未同步 \Seen 也视为已读。
                         if view.readKeys[k] then m.unread = false end
                     end
+                    if m.unread then unreadCount = unreadCount + 1 end
                 end
                 if event.account then
                     -- 单账号列表：替换该账号的旧条目，保留其他账号。
@@ -807,6 +1119,13 @@ function onDaemonLine(line, generation)
                     view.mails = merged
                 else
                     view.mails = items
+                end
+                -- POP3 无 unread_count 事件：用列表+本地已读推导该账号未读数，
+                -- 使角标与列表未读一致；IMAP 仍以服务器 unread_count 为准。
+                if event.account and not serverDriven and isPop3Account(event.account) then
+                    view.accountUnread = view.accountUnread or {}
+                    view.accountUnread[event.account] = unreadCount
+                    recomputeUnread()
                 end
             end
         end
@@ -821,13 +1140,32 @@ function onDaemonLine(line, generation)
             if type(items) == "table" then
                 if event.account then
                     local merged = {}
+                    local seen = {}
+                    local seenLocal = {}
                     for _, m in ipairs(view[field] or {}) do
-                        if m.account ~= event.account then merged[#merged + 1] = m end
+                        -- 本地永久删除条目（EXPUNGE，不进服务器 Trash）必须保留，
+                        -- 否则每次 sync 用服务器 Trash 列表覆盖后本地删除记录丢失。
+                        -- 同一 uid 只能保留一条：重复条目会让“全选删除”只覆盖
+                        -- 少数唯一邮件，并反复对同一 uid 发删除命令。
+                        if m.account ~= event.account then
+                            merged[#merged + 1] = m
+                        elseif m.localDeleted then
+                            local localKey = tostring(m.account or "") .. ":" .. tostring(m.uid)
+                            if not seenLocal[localKey] then
+                                seenLocal[localKey] = true
+                                merged[#merged + 1] = m
+                                seen[tostring(m.uid)] = true
+                            end
+                        end
                     end
                     for _, m in ipairs(items) do
                         m.archive = true
                         m.unread = false
-                        merged[#merged + 1] = m
+                        local key = tostring(m.uid)
+                        if not seen[key] then
+                            merged[#merged + 1] = m
+                            seen[key] = true
+                        end
                     end
                     view[field] = merged
                 else
@@ -840,7 +1178,12 @@ function onDaemonLine(line, generation)
     elseif t == "mail_body" then
         view.body = event.text or ""
         view.bodyAccount = event.account
+        view.bodyLoaded = true
         view.images = {}          -- 切正文时清掉上一封的图片
+        view.attachments = {}     -- 附件元数据由随后的 mail_attachments 填充
+        view.attachmentBusy = nil
+        view.attachmentAccount = event.account
+        view.attachmentUid = view.selectedUid or 0
         view.view = "detail"
         view.busy = false
         publish()
@@ -848,6 +1191,15 @@ function onDaemonLine(line, generation)
         -- 图片事件紧随 mail_body；仅处理当前正文账号，避免多账号串扰
         if event.account == view.bodyAccount then
             loadMailImages(event.account, event.images)
+        end
+    elseif t == "mail_attachments" then
+        -- 附件元数据事件紧随 mail_images；仅处理当前正文账号。
+        if event.account == view.bodyAccount then
+            view.attachments = decodeAttachments(event.account, view.selectedUid or 0, event.attachments)
+            view.attachmentAccount = event.account
+            view.attachmentUid = view.selectedUid or 0
+            view.attachmentBusy = nil
+            publish()
         end
     elseif t == "sent_count" then
         -- 服务器 \Sent 真实数量（按账号累加，避免多账号互相覆盖）
@@ -859,34 +1211,102 @@ function onDaemonLine(line, generation)
         view.sentCount = sum
         publish()
     elseif t == "deleted_count" then
-        -- 服务器 \Trash 真实数量（按账号累加）
+        -- 服务器 \Trash 真实数量（按账号）。只作为基线，不能覆盖本地
+        -- 永久删除增量：IMAP EXPUNGE 不进 Trash，sync 会重发旧基线。
         local aid = event.account or "account0"
-        view.deletedCountByAccount = view.deletedCountByAccount or {}
-        view.deletedCountByAccount[aid] = tonumber(event.count) or 0
-        local sum = 0
-        for _, n in pairs(view.deletedCountByAccount) do sum = sum + (tonumber(n) or 0) end
-        view.deletedCount = sum
+        view.serverDeletedCountByAccount = view.serverDeletedCountByAccount or {}
+        view.serverDeletedCountByAccount[aid] = tonumber(event.count) or 0
+        recomputeArchiveCounts()
         publish()
     elseif t == "deleted" then
         local uid = tonumber(event.count) or 0
         local aid = event.account
+        local removedUnread = false
+        local countedDeleted = false
+        local removedFromInbox = false
+        local removedAccount = ""   -- 实际被移除邮件所属账号，作为计数扣减的权威 key
+        local deletedAccount = aid or event.alias or ""
         for i, m in ipairs(view.mails) do
             if tonumber(m.uid) == uid and (not aid or m.account == aid) then
+                removedFromInbox = true
+                removedAccount = tostring(m.account or "")
                 -- 保存被删邮件对象供"已删除"列表显示（daemon 的 deleted 事件
                 -- 只带 uid，正文已被移除，这里在移除前留一份摘要）。
+                if m.unread ~= false then removedUnread = true end
+                -- 从详情页删除时把已加载的正文一起存档；列表直接删除则没有正文，
+                -- 打开时会走 read_archive 兜底（POP3 无服务器归档时显示"无正文"）。
+                if (m.body == nil or m.body == "") and view.bodyLoaded
+                    and tonumber(view.selectedUid or 0) == uid
+                    and (not aid or view.bodyAccount == aid) then
+                    m.body = view.body or ""
+                end
                 view.deletedMails = view.deletedMails or {}
                 m.archive = true
-                view.deletedMails[#view.deletedMails + 1] = m
+                m.localDeleted = true   -- 本地永久删除，sync 时不能被服务器 Trash 列表覆盖
+                -- 同一封邮件可能因重发 deleted 事件被重复归档；重复条目会让
+                -- “全选删除”只覆盖少数唯一邮件，并重复扣减计数。
+                local duplicate = false
+                for _, d in ipairs(view.deletedMails) do
+                    if d.localDeleted and tonumber(d.uid) == uid
+                        and (not aid or d.account == aid) then
+                        duplicate = true
+                        break
+                    end
+                end
+                if not duplicate then
+                    view.deletedMails[#view.deletedMails + 1] = m
+                    countedDeleted = true
+                end
                 table.remove(view.mails, i) break
             end
         end
-        if view.selectedUid == uid then
-            view.selectedUid = 0
-            view.body = ""
-            view.view = "list"
+    if view.selectedUid == uid then
+        view.selectedUid = 0
+        view.body = ""
+        view.bodyLoaded = false
+        view.attachments = {}
+        view.attachmentBusy = nil
+        view.attachmentUid = 0
+        view.view = "list"
+    end
+        -- 统一计数 key：优先用被移除邮件的 account，事件 account 次之。
+        local aidKey = (removedAccount ~= "" and removedAccount)
+            or tostring(aid or "account0")
+        -- "所有"总数取 baselineByAccount（服务器 EXISTS）。删除一封收件箱
+        -- 邮件后服务器 EXISTS 会 -1，但 daemon 的 deleted 事件不带新 baseline，
+        -- 若不在这里递减，删除后总数会一直停在旧值（例如 142 不变）。
+        -- 仅当确实从 view.mails 移除了一封该账号邮件时才递减，避免重发事件
+        -- 重复扣减；下一次 sync 的 baseline 事件会用服务器真值校正。
+        if removedFromInbox then
+            -- 优先用被移除邮件的 account（最可靠），其次事件 account，最后 alias。
+            local bkey = removedAccount ~= "" and removedAccount
+                or tostring(aid or "")
+            if bkey == "" or tonumber(view.baselineByAccount and view.baselineByAccount[bkey]) == nil then
+                if deletedAccount ~= "" and tonumber(view.baselineByAccount
+                    and view.baselineByAccount[deletedAccount]) ~= nil then
+                    bkey = deletedAccount
+                end
+            end
+            if tonumber(view.baselineByAccount and view.baselineByAccount[bkey]) then
+                local cur = tonumber(view.baselineByAccount[bkey]) or 0
+                view.baselineByAccount[bkey] = math.max(0, cur - 1)
+            end
         end
-        view.deletedCount = (tonumber(view.deletedCount) or 0) + 1
-        notice("邮件已删除")
+        if removedUnread then
+            view.accountUnread = view.accountUnread or {}
+            local cur = tonumber(view.accountUnread[aidKey]) or 0
+            if cur > 0 then
+                view.accountUnread[aidKey] = cur - 1
+                recomputeUnread()
+            end
+        end
+        if countedDeleted then
+            view.localDeletedCountByAccount = view.localDeletedCountByAccount or {}
+            view.localDeletedCountByAccount[aidKey] = (tonumber(view.localDeletedCountByAccount[aidKey]) or 0) + 1
+            recomputeArchiveCounts()
+            saveLocalState()
+            notice("邮件已删除")
+        end
         publish()
     elseif t == "marked_read" then
         notice("已标记为已读")
@@ -990,6 +1410,49 @@ local function sendCommand(request, callback, retried)
     return ok
 end
 
+local function commandSucceeded(ok, resp)
+    return ok == true and type(resp) == "string"
+        and resp:find('"ok"%s*:%s*true') ~= nil
+end
+
+-- 记录一封已发送邮件，供「已发送」筛选与详情立即显示。
+local function appendSentMail(to, subject, body, account, alias, email, attPaths)
+    local aid = tostring(account or "")
+    view.sentCountByAccount = view.sentCountByAccount or {}
+    view.sentCountByAccount[aid] = (tonumber(view.sentCountByAccount[aid]) or 0) + 1
+    recomputeArchiveCounts()
+    view.sentMails = view.sentMails or {}
+    -- 记录发送时的附件（名称/大小/本地源文件路径），供已发送详情展示与再次打开。
+    local attMeta = nil
+    if type(attPaths) == "table" and #attPaths > 0 then
+        attMeta = {}
+        for i, p in ipairs(attPaths) do
+            local info = noctalia.fileInfo and noctalia.fileInfo(p) or nil
+            attMeta[#attMeta + 1] = {
+                index = i - 1,
+                name = common.safeFilename(p:match("([^/]+)$") or p),
+                size = (type(info) == "table" and tonumber(info.size)) or 0,
+                mime = "",
+                path = p,
+            }
+        end
+    end
+    view.sentMails[#view.sentMails + 1] = {
+        uid = view.sentCount,  -- 唯一 id，避免多条 sent 详情互相冲突
+        subject = subject,
+        from = to,
+        date = os.date("%Y年%m月%d日 %H:%M"),
+        account = account or "",
+        alias = alias,
+        email = email,
+        unread = false,
+        archive = true,
+        body = body,
+        attachments = attMeta,
+    }
+    saveLocalState()
+end
+
 -- 处理面板动作
 local function handleAction(payload)
     local action = payload.action
@@ -1035,29 +1498,86 @@ local function handleAction(payload)
         end
     elseif action == "read" then
         local uid = tonumber(payload.uid) or 0
+        local explicitKey = type(payload.key) == "string" and payload.key or ""
         view.busy = true
         view.selectedUid = uid
         view.selectedAccount = account
-        -- 归档条目（已发送/已删除）不在服务器，只做本地详情，不发 daemon 命令。
+        view.bodyLoaded = false
+        view.attachments = {}
+        view.attachmentBusy = nil
+        view.attachmentAccount = account
+        view.attachmentUid = uid
+        -- 归档条目（已发送/已删除）：列表是 header-only，必须从真实文件夹补取正文。
         if payload.archive then
-            -- sent/deleted 条目在 panel 侧按当前筛选定位，service 这里只记录
-            -- 选中态；正文由 panel 从条目 body 字段本地取，不覆盖。
+            local folder = type(payload.archive) == "string" and payload.archive or ""
+            local archiveMail
+            local lists = {}
+            if folder == "sent_list" then
+                lists = { view.sentMails }
+            elseif folder == "deleted_list" then
+                lists = { view.deletedMails }
+            else
+                lists = { view.sentMails, view.deletedMails }
+            end
+            for _, list in ipairs(lists) do
+                for _, m in ipairs(list or {}) do
+                    if tonumber(m.uid) == uid and (not account or m.account == account) then
+                        archiveMail = m
+                        break
+                    end
+                end
+                if archiveMail then break end
+            end
             view.view = "detail"
+            view.busy = true
+            view.bodyLoaded = false
             view.body = ""
+            if archiveMail and type(archiveMail.body) == "string" and archiveMail.body ~= "" then
+                -- 本地已缓存正文（例如发件箱或删除前已打开过）：直接展示。
+                view.body = archiveMail.body
+                view.bodyAccount = account
+                view.bodyLoaded = true
+                view.busy = false
+                publish()
+                return
+            end
+            -- IMAP 从 \Sent / \Trash 重新 FETCH；POP3 没有服务器归档，失败后显示（无正文）。
+            sendCommand({ action = "read_archive", uid = uid, account = account,
+                folder = folder ~= "" and folder or nil }, function(ok, resp)
+                if not commandSucceeded(ok, resp) then
+                    view.busy = false
+                    view.body = ""
+                    view.bodyLoaded = true
+                    publish()
+                end
+            end)
             publish()
             return
         end
-        -- 记录逐封已读（daemon 的 mail_list 不带 \Seen 标志，面板靠本地
-        -- readKeys 判定未读）。用 account:uid 复合键避免多账号 uid 冲突。
-        local key = tostring(account or "") .. ":" .. tostring(uid)
+        -- 找到对应邮件条目（优先用稳定 UIDL key 定位，避免 POP3 删除后序号错位）。
+        local targetMail
+        for _, m in ipairs(view.mails or {}) do
+            if tonumber(m.uid) == uid and (not account or m.account == account) then
+                if not targetMail then targetMail = m end
+                if explicitKey ~= "" and type(m.key) == "string" and m.key == explicitKey then
+                    targetMail = m
+                    break
+                end
+            end
+        end
+        local stableKey = explicitKey
+        if stableKey == "" and targetMail and type(targetMail.key) == "string" then
+            stableKey = targetMail.key
+        end
+        -- 记录逐封已读：POP3 用 UIDL 作为 token（序号重排后仍稳定），IMAP 用 uid。
+        local keyToken = stableKey ~= "" and stableKey or tostring(uid)
+        local key = tostring(account or "") .. ":" .. keyToken
         view.readKeys = view.readKeys or {}
         local wasUnread = view.readKeys[key] ~= true
         view.readKeys[key] = true
-        for _, m in ipairs(view.mails or {}) do
-            if tonumber(m.uid) == uid and (not account or m.account == account) then
-                if m.unread ~= false then wasUnread = true end
-                m.unread = false
-            end
+        if targetMail then
+            if targetMail.unread ~= false then wasUnread = true end
+            targetMail.unread = false
         end
         -- 角标数字随之递减：打开一封此前未读的邮件，对应账号未读 -1。
         if wasUnread then
@@ -1070,97 +1590,391 @@ local function handleAction(payload)
             end
         end
         publish()
-        sendCommand({ action = "read", uid = uid, account = account })
-        sendCommand({ action = "mark_read", uid = uid, account = account })
+        saveLocalState()
+        local reqKey = stableKey ~= "" and stableKey or nil
+        sendCommand({ action = "read", uid = uid, key = reqKey, account = account }, function(ok, resp)
+            if commandSucceeded(ok, resp) then
+                sendCommand({ action = "mark_read", uid = uid, key = reqKey, account = account })
+            else
+                -- 邮件不存在/已删除：daemon 不再伪造正文，这里彻底回退详情态，
+                -- 不留上一封的正文，也不显示"无法解析正文"的幽灵详情页。
+                view.busy = false
+                view.view = "list"
+                view.selectedUid = 0
+                view.body = ""
+                view.bodyLoaded = false
+                view.bodyAccount = nil
+                view.attachments = {}
+                view.images = {}
+                notice("邮件已不存在或已被删除")
+                publish()
+            end
+        end)
+    elseif action == "delete_archive" then
+        -- 已发送/已删除归档条目不在 INBOX。必须用专用命令删真实
+        -- \Sent / \Trash，且不能发 INBOX 的 deleted 事件，否则同一 uid
+        -- 会误删收件箱邮件并反向增加“已删除”计数。
+        local uid = tonumber(payload.uid) or 0
+        local a = type(payload.account) == "string" and payload.account or account
+        local field = type(payload.field) == "string" and payload.field or ""
+        local folder = type(payload.folder) == "string" and payload.folder or ""
+        if field ~= "sentMails" and field ~= "deletedMails" then
+            field = folder == "sent_list" and "sentMails" or "deletedMails"
+        end
+        if payload.localOnly then
+            -- 本地永久删除条目已不在服务器归档文件夹里，只做本地移除，
+            -- 绝不能按 uid 去 \Sent / \Trash 误删别的邮件。
+            removeArchiveEntries(field, uid, a)
+            view.view = "list"
+            view.selectedUid = 0
+            view.body = ""
+            view.bodyLoaded = false
+            view.bodyAccount = nil
+            view.attachments = {}
+            notice("邮件已删除")
+            view.busy = false
+            publish()
+            return
+        end
+        if uid > 0 then
+            sendCommand({ action = "delete_archive", uid = uid, account = a,
+                folder = folder }, function(ok, resp)
+                if commandSucceeded(ok, resp) then
+                    removeArchiveEntries(field, uid, a)
+                    view.view = "list"
+                    view.selectedUid = 0
+                    view.body = ""
+                    view.bodyLoaded = false
+                    view.bodyAccount = nil
+                    view.attachments = {}
+                    notice("邮件已删除")
+                else
+                    -- 失败也回列表，避免旋转图层靠看门狗才收起；条目仍在。
+                    view.view = "list"
+                    view.selectedUid = 0
+                    notice("删除失败")
+                end
+                view.busy = false
+                publish()
+            end)
+        end
     elseif action == "delete" then
         local uid = tonumber(payload.uid) or 0
+        local stableKey = type(payload.key) == "string" and payload.key or ""
+        if stableKey == "" then
+            for _, m in ipairs(view.mails or {}) do
+                if tonumber(m.uid) == uid and (not account or m.account == account)
+                    and type(m.key) == "string" and m.key ~= "" then
+                    stableKey = m.key
+                    break
+                end
+            end
+        end
         if uid > 0 then
-            sendCommand({ action = "delete", uid = uid, account = account })
+            sendCommand({ action = "delete", uid = uid,
+                key = (stableKey ~= "" and stableKey or nil), account = account },
+                function(ok, resp)
+                    if not commandSucceeded(ok, resp) then
+                        notice("删除失败")
+                    end
+                end)
         end
     elseif action == "delete_batch" then
-        -- 多选删除：archiveField 非空表示 sent/deleted 本地归档条目（不在服务器），
-        -- 直接从对应列表移除；其余为服务器邮件，串行发 delete 避免并发命令交错。
+        -- 多选删除：归档条目必须从真实 \Sent / \Trash 删除；本地永久删除
+        -- 条目（EXPUNGE，已不在服务器）只做本地移除。两类都不能再走 INBOX
+        -- 的 delete，否则会误删收件箱邮件并让“已删除”列表越删越多。
         local sels = payload.selections or {}
         local archiveField = payload.archiveField or ""
-        local removedArchive = 0
-        local serverSels = {}
+        local ops = {}
         if archiveField ~= "" and type(view[archiveField]) == "table" then
             local kill = {}
             for _, sel in ipairs(sels) do kill[tonumber(sel.uid) or 0] = true end
-            local kept = {}
+            local opSeen = {}
+            local folder = archiveField == "sentMails" and "sent_list" or "deleted_list"
             for _, m in ipairs(view[archiveField]) do
-                if kill[tonumber(m.uid)] then removedArchive = removedArchive + 1
-                else kept[#kept + 1] = m end
+                if kill[tonumber(m.uid)] then
+                    local opKey = tostring(m.account or "") .. ":" .. tostring(m.uid)
+                    -- 同一 uid 的重复条目只发一次删除命令。
+                    if not opSeen[opKey] then
+                        opSeen[opKey] = true
+                        ops[#ops + 1] = {
+                            archive = true,
+                            localOnly = m.localDeleted == true,
+                            uid = tonumber(m.uid) or 0,
+                            account = tostring(m.account or ""),
+                            field = archiveField,
+                            folder = folder,
+                        }
+                    end
+                end
             end
-            view[archiveField] = kept
-            local counter = archiveField == "sentMails" and "sentCount" or "deletedCount"
-            view[counter] = math.max(0, (tonumber(view[counter]) or 0) - removedArchive)
         else
             for _, sel in ipairs(sels) do
                 local uid = tonumber(sel.uid) or 0
                 if uid > 0 then
-                    serverSels[#serverSels + 1] = { uid = uid, account = sel.account or "" }
+                    local key = type(sel.key) == "string" and sel.key or ""
+                    if key == "" then
+                        for _, m in ipairs(view.mails or {}) do
+                            if tonumber(m.uid) == uid
+                                and (not sel.account or sel.account == "" or m.account == sel.account) then
+                                if type(m.key) == "string" and m.key ~= "" then key = m.key end
+                                break
+                            end
+                        end
+                    end
+                    ops[#ops + 1] = {
+                        archive = false,
+                        uid = uid,
+                        key = key,
+                        account = sel.account or "",
+                    }
                 end
             end
         end
-        local total = removedArchive + #serverSels
-        local function sendNext(i, okCount)
-            if i > #serverSels then
-                if total > 0 then notice("已删除 " .. total .. " 封邮件") end
-                publish()
-                return
+        -- 归档条目按账号+文件夹分组，每组用一条 delete_archive_batch 命令
+        -- 一次删完所有 uid。此前每条 uid 发一条、串行等回调，真实环境里
+        -- sync/IDLE 并发时回调链会断，导致“全选只删了几条”。
+        local groups = {}
+        local groupOrder = {}
+        local inboxOps = {}
+        local localOnlyOps = {}
+        for _, op in ipairs(ops) do
+            if op.localOnly then
+                localOnlyOps[#localOnlyOps + 1] = op
+            elseif op.archive then
+                local gk = tostring(op.account) .. "|" .. tostring(op.field) .. "|" .. tostring(op.folder)
+                if not groups[gk] then
+                    groups[gk] = { account = op.account, field = op.field,
+                        folder = op.folder, uids = {} }
+                    groupOrder[#groupOrder + 1] = gk
+                end
+                local g = groups[gk]
+                g.uids[#g.uids + 1] = tostring(op.uid)
+                g[#g + 1] = op
+            else
+                inboxOps[#inboxOps + 1] = op
             end
-            local sel = serverSels[i]
-            sendCommand({ action = "delete", uid = sel.uid, account = sel.account }, function(ok)
-                sendNext(i + 1, okCount + (ok and 1 or 0))
-            end)
         end
-        if #serverSels > 0 then
+        -- 本地永久删除条目：立即移除，无网络命令。
+        for _, op in ipairs(localOnlyOps) do
+            removeArchiveEntries(op.field, op.uid, op.account)
+        end
+        local total = #ops
+        local completed = #localOnlyOps
+        local okCount = #localOnlyOps
+        local function finishOne(ok)
+            completed = completed + 1
+            if ok then okCount = okCount + 1 end
+            if completed >= total then
+                if okCount > 0 then
+                    notice("已删除 " .. okCount .. " 封邮件")
+                elseif total > 0 then
+                    notice("删除失败")
+                end
+                view.busy = false
+                publish()
+            end
+        end
+        -- 每组归档发一条批量命令：成功后整组本地移除。
+        for _, gk in ipairs(groupOrder) do
+            local g = groups[gk]
+            sendCommand({ action = "delete_archive_batch", uids = g.uids,
+                account = g.account, field = g.field, folder = g.folder },
+                function(ok, resp)
+                    if commandSucceeded(ok, resp) then
+                        for _, op in ipairs(g) do
+                            removeArchiveEntries(op.field, op.uid, op.account)
+                        end
+                        finishOne(true)
+                    else
+                        finishOne(false)
+                    end
+                end)
+        end
+        -- 收件箱邮件仍逐条 delete（需要稳定 key，不能批量）。
+        for _, op in ipairs(inboxOps) do
+            sendCommand({ action = "delete", uid = op.uid,
+                key = (op.key ~= "" and op.key or nil), account = op.account },
+                function(ok, resp)
+                    finishOne(commandSucceeded(ok, resp))
+                end)
+        end
+        if total > 0 then
             view.busy = true
             publish()
-            sendNext(1, 0)
         else
-            if total > 0 then notice("已删除 " .. total .. " 封邮件") end
             publish()
         end
     elseif action == "reply" then
         local to = payload.to or ""
         local subject = payload.subject or ""
         local body = payload.body or ""
-        sendCommand({ action = "reply", to = to, subject = subject, body = body, account = account },
+        local attPaths, attErr = collectSendAttachments(payload.attachments)
+        if not attPaths then
+            notice(attErr or "附件无效")
+            publish()
+            return
+        end
+        local req = { action = "reply", to = to, subject = subject, body = body, account = account }
+        if #attPaths > 0 then req.attachments = attPaths end
+        sendCommand(req,
             function(ok, resp)
                 if ok and string.find(resp, '"ok"%s*:%s*true') then
-                    view.sentCount = (tonumber(view.sentCount) or 0) + 1
                     -- 保存已发送条目供"已发送"列表显示。date 用中文，
                     -- panel 的 formatDate 解析失败会原样显示。
-                    view.sentMails = view.sentMails or {}
-                    view.sentMails[#view.sentMails + 1] = {
-                        uid = view.sentCount,  -- 唯一 id，避免多条 sent 详情互相冲突
-                        subject = subject,
-                        from = to,
-                        date = os.date("%Y年%m月%d日 %H:%M"),
-                        account = account or "",
-                        alias = nil,
-                        email = nil,
-                        unread = false,
-                        archive = true,
-                        body = body,
-                    }
-                    notice("回复已发送")
+                    appendSentMail(to, subject, body, account, nil, nil, attPaths)
+                    notice(#attPaths > 0 and ("回复已发送（含 " .. #attPaths .. " 个附件）") or "回复已发送")
                     view.view = "list"
                 else
                     notice("回复发送失败")
                 end
                 publish()
             end)
+    elseif action == "compose" then
+        -- 新建邮件：收件人/正文必填；发件账号取明确选择，缺失时回落第一个账号。
+        local function trim(s)
+            return tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", "")
+        end
+        local to = trim(payload.to)
+        local subject = payload.subject or ""
+        local body = payload.body or ""
+        if to == "" then
+            notice("请填写收件人")
+            return
+        end
+        if tostring(body):match("^%s*$") then
+            notice("请填写正文")
+            return
+        end
+        local from = tostring(payload.account or "")
+        local acctAlias, acctEmail, found = "", "", false
+        for _, a in ipairs(view.accountsConfig or {}) do
+            if tostring(a.id or "") == from then
+                found = true
+                acctAlias = tostring(a.alias or "")
+                acctEmail = tostring(a.email or "")
+                break
+            end
+        end
+        if not found then
+            local first = (view.accountsConfig or {})[1]
+            if not first then
+                notice("请先添加邮箱账号")
+                return
+            end
+            from = tostring(first.id or "")
+            acctAlias = tostring(first.alias or "")
+            acctEmail = tostring(first.email or "")
+        end
+        local attPaths, attErr = collectSendAttachments(payload.attachments)
+        if not attPaths then
+            notice(attErr or "附件无效")
+            publish()
+            return
+        end
+        local req = { action = "reply", to = to, subject = subject, body = body, account = from }
+        if #attPaths > 0 then req.attachments = attPaths end
+        sendCommand(req,
+            function(ok, resp)
+                if ok and string.find(resp, '"ok"%s*:%s*true') then
+                    appendSentMail(to, subject, body, from,
+                        acctAlias ~= "" and acctAlias or nil,
+                        acctEmail ~= "" and acctEmail or nil,
+                        attPaths)
+                    notice(#attPaths > 0 and ("邮件已发送（含 " .. #attPaths .. " 个附件）") or "邮件已发送")
+                    view.view = "list"
+                else
+                    notice("邮件发送失败")
+                end
+                publish()
+            end)
     elseif action == "back" then
         view.view = "list"
         view.body = ""
+        view.bodyLoaded = false
+        view.attachments = {}
+        view.attachmentBusy = nil
+        view.attachmentUid = 0
         publish()
     elseif action == "set_view" then
-        view.view = payload.view or "list"
+        local target = payload.view or "list"
+        if target ~= "list" and target ~= "detail" and target ~= "reply"
+            and target ~= "compose" and target ~= "attachPick"
+            and target ~= "accounts" and target ~= "accountEdit" then
+            target = "list"
+        end
+        view.view = target
         if view.view == "accounts" then publishAccounts() end
         publish()
+    elseif action == "open_attachment" or action == "save_attachment" then
+        -- 附件点击：归档（已发送）条目用本地源文件路径；服务器邮件按需
+        -- 调 daemon attachment 命令拉取并解码保存到 data 目录，再交给宿主打开/定位。
+        local index = tonumber(payload.index)
+        local localPath = type(payload.path) == "string" and payload.path or ""
+        local wantOpen = (action == "open_attachment")
+        if localPath ~= "" then
+            if not (noctalia.fileExists and noctalia.fileExists(localPath)) then
+                notice("附件文件已不存在：" .. common.safeFilename(localPath))
+            elseif wantOpen and not openLocalPath(localPath) then
+                notice("无法打开附件")
+            elseif not wantOpen and not revealLocalPath(localPath) then
+                notice("无法定位附件")
+            end
+            publish()
+            return
+        end
+        if not index then
+            notice("附件参数无效")
+            return
+        end
+        local list = view.attachments or {}
+        local att, pos = nil, nil
+        for i, a in ipairs(list) do
+            if tonumber(a.index) == index then att = a; pos = i; break end
+        end
+        if not att then
+            notice("附件不存在，请重新打开邮件")
+            return
+        end
+        if att.savedPath and noctalia.fileExists and noctalia.fileExists(att.savedPath) then
+            if wantOpen then
+                if not openLocalPath(att.savedPath) then notice("无法打开附件") end
+            elseif not revealLocalPath(att.savedPath) then
+                notice("无法定位附件")
+            end
+            return
+        end
+        if view.attachmentBusy ~= nil then return end
+        local uid = tonumber(att.uid or view.attachmentUid or view.selectedUid) or 0
+        local acct = att.account or view.attachmentAccount or view.selectedAccount
+        local dest = attachmentDestFor(list, pos)
+        if not dest or uid <= 0 then
+            notice("附件参数无效")
+            return
+        end
+        noctalia.mkdirAll(attachmentDirFor(acct, uid))
+        local stableKey = findMailKey(uid, acct)
+        local req = { action = "attachment", uid = uid, index = index, dest = dest, account = acct }
+        if stableKey ~= "" then req.key = stableKey end
+        view.attachmentBusy = index
+        publish()
+        sendCommand(req, function(ok, resp)
+            view.attachmentBusy = nil
+            if commandSucceeded(ok, resp) then
+                att.savedPath = dest
+                local sz = type(resp) == "string" and tonumber(string.match(resp, '"size"%s*:%s*(%d+)')) or nil
+                if sz then att.size = sz end
+                publish()
+                if wantOpen then
+                    if not openLocalPath(dest) then notice("附件已保存：" .. tostring(att.name or "")) end
+                elseif not revealLocalPath(dest) then
+                    notice("附件已保存：" .. dest)
+                end
+            else
+                publish()
+                notice("附件保存失败")
+            end
+        end)
     elseif action == "account_new" then
         -- 新增账号：打开空白编辑表单。
         view.accountEditId = ""
@@ -1238,7 +2052,10 @@ function onConfigChanged()
         daemonStarted = false
         view.mails = {}
         view.body = ""
-        if view.view == "detail" or view.view == "reply" then view.view = "list" end
+        view.bodyLoaded = false
+        view.attachments = {}
+        if view.view == "detail" or view.view == "reply" or view.view == "compose"
+            or view.view == "attachPick" then view.view = "list" end
         view.selectedUid = 0
         publish()
         startDaemonAfterClean()
@@ -1274,6 +2091,7 @@ end
 -- 守护进程只放在 onEnable 里，热重载后 maild 不会运行、面板停在「未连接」。
 -- 参考本机 bongoCat/airRadio/localAddress：初始化在顶层立即执行，onEnable 幂等补调。
 ensureDirs()
+restoreLocalState()      -- 恢复 POP3 本地已读/已发送/已删除记录（服务重载后不丢）
 noctalia.state.watch(ACTION_KEY, function(payload)
     if type(payload) == "table" and payload.action then
         handleAction(payload)

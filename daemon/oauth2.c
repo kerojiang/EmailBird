@@ -9,6 +9,8 @@
 #include <strings.h>
 #include <time.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <curl/curl.h>
 
 /* ---------------- base64 ---------------- */
@@ -160,9 +162,14 @@ static void emit_event(const char *key, const char *value) {
 
 /* ---------------- token cache ---------------- */
 static void save_token(const char *path, const OAuthToken *t) {
-    /* Write 0600. */
-    FILE *f = fopen(path, "w");
-    if (!f) return;
+    /* 以 0600 原子创建：token 含敏感凭据，不能依赖 umask 的 fopen("w") 默认权限。
+     * O_CREAT 的 mode 受 umask 收窄（只会更严），再对已存在的旧文件 chmod 0600，
+     * 修复历史上可能以 0644 落盘的 token 缓存。 */
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return;
+    chmod(path, 0600);
+    FILE *f = fdopen(fd, "w");
+    if (!f) { close(fd); return; }
     fprintf(f, "{\"access_token\":\"%s\",\"refresh_token\":\"%s\","
                "\"expires_at\":%ld,\"token_type\":\"%s\"}",
             t->access_token, t->refresh_token, t->expires_at, t->token_type);

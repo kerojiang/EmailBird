@@ -80,14 +80,16 @@ function M.defaultView()
         statusText = "",
         unread = 0,
         baseline = 0,
-        deletedCount = 0,        -- 本次运行累计已删除邮件数
+        deletedCount = 0,        -- 已删除总数 = 服务器 Trash 基线 + 本地永久删除增量
+        serverDeletedCountByAccount = {}, -- account_id -> 服务器 \Trash 数量（sync 时刷新）
+        localDeletedCountByAccount = {},  -- account_id -> 本地永久删除数（EXPUNGE，不进 Trash）
         sentCount = 0,           -- 本次运行累计已发送（回复）数
         filter = "all",          -- 列表筛选：all / unread / sent / deleted
         accountFilter = "all",   -- 账号筛选："all" 或账号 id，切换只看某个邮箱
         accountAliases = {},     -- account_id -> alias（账号切换胶囊显示用）
-        readKeys = {},           -- "account:uid" -> true，本次运行内已读的邮件
-        deletedMails = {},       -- 本次运行内删除的邮件条目（含 uid/subject/from/date/account）
-        sentMails = {},          -- 本次运行内已发送的回复条目
+        readKeys = {},           -- "account:token" -> true（IMAP uid / POP3 UIDL，已持久化）
+        deletedMails = {},       -- 已删除归档（含 uid/subject/from/date/account；POP3 持久化）
+        sentMails = {},          -- 已发送归档（含回复与新建邮件；POP3 持久化）
         accountUnread = {},      -- account_id -> 未读数
         baselineByAccount = {},  -- account_id -> EXISTS 基线
         mails = {},              -- 数组：{ uid, subject, from, account, alias }
@@ -95,8 +97,13 @@ function M.defaultView()
         selectedAccount = nil,   -- 当前打开邮件所属账号
         body = "",
         bodyAccount = nil,       -- 当前正文所属账号
+        bodyLoaded = false,      -- 当前邮件正文已收到（区分「空正文」与「加载中」）
         images = {},             -- 当前正文的图片 {path, url}，本地文件路径供 ui.image 显示
-        view = "list",           -- list / detail / reply / accounts / accountEdit
+        attachments = {},        -- 当前邮件附件 [{index, name, size, mime, savedPath?}]
+        attachmentAccount = nil, -- 当前附件所属账号
+        attachmentUid = 0,       -- 当前附件所属邮件 uid
+        attachmentBusy = nil,    -- 正在保存/打开的附件 index（nil=空闲）
+        view = "list",           -- list / detail / reply / compose / attachPick / accounts / accountEdit
         accountsConfig = {},     -- 账号管理：脱敏后的账号列表（id/alias/email/protocol/preset/hosts/ports/passwordSet）
         accountsReady = false,   -- service 已发布过 accountsConfig（真源已加载）
         accountEditId = "",      -- 正在编辑的账号 id（空=新增）
@@ -185,6 +192,81 @@ function M.senderName(from)
     local addr = string.match(from, "<([^>]+)>")
     if addr then return addr end
     return from
+end
+
+-- 附件大小显示：B / KB / MB（保留 1 位小数并去掉 .0）。
+function M.formatSize(bytes)
+    local n = tonumber(bytes) or 0
+    if n < 1024 then return tostring(math.floor(n)) .. " B" end
+    local units = { "KB", "MB", "GB" }
+    local v = n
+    local u = "B"
+    for i = 1, #units do
+        v = v / 1024
+        u = units[i]
+        if v < 1024 then break end
+    end
+    local s = string.format("%.1f", v)
+    if string.sub(s, -2) == ".0" then s = string.sub(s, 1, -3) end
+    return s .. " " .. u
+end
+
+-- UTF-8 按字符取前 n 个字符（不切断多字节序列）。
+local function utf8Prefix(s, n)
+    if n <= 0 then return "" end
+    local chars, i, bytes = 0, 1, #s
+    while i <= bytes and chars < n do
+        local c = string.byte(s, i)
+        local step = 1
+        if c >= 0xF0 then step = 4
+        elseif c >= 0xE0 then step = 3
+        elseif c >= 0xC0 then step = 2 end
+        i = i + step
+        chars = chars + 1
+    end
+    local cut = i - 1
+    if cut > bytes then cut = bytes end
+    return string.sub(s, 1, cut)
+end
+
+-- 附件文件名净化：只保留 basename，去掉路径分隔/控制字符/各系统保留字符，
+-- 防目录穿越与非法文件名；保留中文等 UTF-8 字符，超长时保扩展名截断。
+function M.safeFilename(name, maxChars)
+    local v = tostring(name or "")
+    -- 取最后一个 / 或 \ 之后的部分（同时在 Windows/Unix 语义下防穿越）。
+    v = string.gsub(v, "\\", "/")
+    v = string.match(v, "([^/]*)$") or ""
+    v = string.gsub(v, "[%z\1-\31\127]", "_")
+    v = string.gsub(v, '[\\/:*?"<>|]', "_")
+    v = string.gsub(v, "^%s*(.-)%s*$", "%1")
+    v = string.gsub(v, "^%.+", "")   -- 隐藏文件 / . / .. 归一
+    v = string.gsub(v, "^%s+", "")
+    if v == "" then return "attachment" end
+    local limit = tonumber(maxChars) or 80
+    -- 按字符数截断（含中文时字节数不等于字符数）。
+    local chars, i = 0, 1
+    while i <= #v and chars < limit do
+        local c = string.byte(v, i)
+        local step = 1
+        if c >= 0xF0 then step = 4
+        elseif c >= 0xE0 then step = 3
+        elseif c >= 0xC0 then step = 2 end
+        i = i + step
+        chars = chars + 1
+    end
+    if i <= #v then
+        local cut = i - 1
+        local stem, ext = string.match(v, "^(.*)(%.[%w]+)$")
+        if stem and ext and #ext <= 12 and #stem > 0 then
+            local keep = limit - #ext
+            if keep < 1 then keep = 1 end
+            v = utf8Prefix(stem, keep) .. ext
+        else
+            v = utf8Prefix(v, limit)
+        end
+    end
+    if v == "" then return "attachment" end
+    return v
 end
 
 return M

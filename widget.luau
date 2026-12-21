@@ -21,7 +21,7 @@ local function render()
     local unread = tonumber(view.unread) or 0
     local status = view.status or "off"
     local connected = (status == "idle" or status == "idle_renewed"
-        or status == "connected" or status == "synced")
+        or status == "connected" or status == "synced" or status == "pop3_mode")
     local dotColor = connected and P.green or P.text3
 
     -- 默认仅在有未读邮件时显示；开启 show_when_idle 后始终显示（参照 printers 插件）。
